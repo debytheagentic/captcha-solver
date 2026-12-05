@@ -154,10 +154,10 @@ Proxy is per-request only: pass `"proxy"` on `POST /solve`. No env fallback.
 | `__init__.py`   | Package exports                                    |
 | `README.md`     | This file                                          |
 
-The Mistral `KeyPool` + shared `apikey.txt` and the browser helpers
-(selector / pre-actions / post_fetch) now live in `../common/`
-(`common/mistral.py`, `common/apikey.txt`, `common/browser.py`), shared with the
-reCAPTCHA solver.
+The Mistral `KeyPool` + shared `mistral-api.key` (legacy `apikey.txt` still
+honoured) and the browser helpers (selector / pre-actions / post_fetch) now live
+in `../common/` (`common/mistral.py`, `common/mistral-api.key`, `common/browser.py`),
+shared with the reCAPTCHA solver.
 
 ## Running
 

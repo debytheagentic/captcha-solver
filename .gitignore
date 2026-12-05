@@ -16,6 +16,7 @@ build/
 .solver-token.env
 apikey.txt
 **/apikey.txt
+**/*-api.key
 
 # Local-only
 AGENTS.md

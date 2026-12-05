@@ -5,3 +5,5 @@ __pycache__
 .git
 .pytest_cache
 *.log
+**/*-api.key
+**/apikey.txt

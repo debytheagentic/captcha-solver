@@ -510,7 +510,7 @@ captcha-solver/
 ├── common/
 │   ├── mistral.py         # shared Mistral vision KeyPool (round-robin + failover)
 │   ├── browser.py         # shared helpers: selector/pre_actions/browser_kwargs/post_fetch
-│   └── apikey.txt         # single Mistral key pool, one per line (chmod 600, gitignored)
+│   └── mistral-api.key    # single Mistral key pool, one per line (chmod 600, gitignored)
 ├── turnstile/solve.py     # Turnstile solver (CloakBrowser, headless)
 ├── recaptcha/solve.py     # reCAPTCHA v2/v3/invisible (CloakBrowser, headed)
 ├── recaptcha/image_solve.py
@@ -548,6 +548,7 @@ captcha-solver/
     └── README.md
 ```
 
-> The per-package `mistral.py` and `apikey.txt` were consolidated into `common/`
+> The per-package `mistral.py` and key pool were consolidated into `common/` —
+> `common/mistral-api.key`, with the legacy `common/apikey.txt` still honoured
 > (they had diverged; the key files were byte-identical). The legacy Whisper-based
 > audio-challenge fallback was removed — it was dead code and reliably IP-blocked.

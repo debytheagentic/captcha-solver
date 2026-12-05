@@ -3,7 +3,7 @@
 Shared by the reCAPTCHA and hCaptcha image solvers. Exposes `classify` (yes/no),
 `classify_custom`, and `ask` (free-form, e.g. numbered-grid cell picks).
 
-`apikey.txt` holds thousands of keys; the pool starts at a caller-chosen offset,
+`common/mistral-api.key` holds thousands of keys; the pool starts at a caller-chosen offset,
 rotates round-robin, and on a per-key failure (401/403/429) parks the key for a
 wall-clock cooldown and retries the SAME request on the next key.
 
@@ -137,7 +137,10 @@ class KeyPool:
 
 # self-check: pool loads, rotates, and a 1x1 red tile classifies without crashing.
 if __name__ == "__main__":
-    pool = KeyPool(str(Path(__file__).parent / "apikey.txt"))
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from common.keys import mistral_keyfile
+    pool = KeyPool(str(mistral_keyfile()))
     print("keys loaded:", len(pool.keys))
     red = ("iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAYAAACp8Z5+AAAAEUlEQVR42mP8"
            "z8BQz0AEYBxVSFXyW3aBAAAAAElFTkSuQmCC")

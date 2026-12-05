@@ -22,6 +22,7 @@ from pathlib import Path
 
 import cloakbrowser
 
+from common.keys import mistral_keyfile
 from common.mistral import KeyPool
 from common.browser import browser_kwargs, run_pre_actions, run_post_fetch, route_glob
 
@@ -30,7 +31,7 @@ _solve_lock = asyncio.Lock()
 _TEMPLATE_PATH = Path(__file__).parent / "template.html"
 HTML_TEMPLATE = _TEMPLATE_PATH.read_text()
 
-_KEYFILE = Path(__file__).parent.parent / "common" / "apikey.txt"
+_KEYFILE = mistral_keyfile()
 _keypool = None
 
 

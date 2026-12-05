@@ -14,9 +14,11 @@ import logging
 import re
 from pathlib import Path
 
+from common.keys import mistral_keyfile
+
 log = logging.getLogger(__name__)
 
-_KEYFILE = Path(__file__).resolve().parent.parent / "common" / "apikey.txt"
+_KEYFILE = mistral_keyfile()
 _pool = None
 
 

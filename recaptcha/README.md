@@ -137,8 +137,9 @@ regresses below the pre-ONNX baseline.
 
 ### Mistral key pool
 
-`common/mistral.py` `KeyPool` reads `common/apikey.txt` (one key per line, shared with
-the hCaptcha solver), starts at a pid-varied offset, rotates round-robin, and on
+`common/mistral.py` `KeyPool` reads `common/mistral-api.key` (one key per line, shared with
+the hCaptcha solver; legacy `common/apikey.txt` still honoured), starts at a pid-varied
+offset, rotates round-robin, and on
 `401/403/429` skips to the next key and retries the same request (parking the dead key
 for a **60-second wall-clock cooldown**). Model is `mistral-medium-latest` by default
 (override with `RECAPTCHA_MISTRAL_MODEL`) — note `pixtral-12b` aliases to a text model
@@ -226,9 +227,9 @@ asyncio.run(solve_recaptcha_invisible_realpage(
 | `template.html`  | v2 widget page (`.g-recaptcha` + api.js / enterprise.js) |
 | `__init__.py`    | Package exports                                    |
 
-The Mistral `KeyPool` and the shared `apikey.txt` now live in `../common/` (shared with
-the hCaptcha solver), as do the selector / pre-action / post_fetch browser helpers
-(`../common/browser.py`).
+The Mistral `KeyPool` and the shared `mistral-api.key` (legacy `apikey.txt` still
+honoured) now live in `../common/` (shared with the hCaptcha solver), as do the
+selector / pre-action / post_fetch browser helpers (`../common/browser.py`).
 
 ## Dependencies
 

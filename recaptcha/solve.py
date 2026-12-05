@@ -26,12 +26,13 @@ from pathlib import Path
 import cloakbrowser
 
 from common.browser import browser_kwargs, run_pre_actions, run_post_fetch, route_glob
+from common.keys import mistral_keyfile
 from common.mistral import KeyPool
 from .image_solve import solve_image_challenge
 
 log = logging.getLogger(__name__)
 
-_KEYFILE = Path(__file__).parent.parent / "common" / "apikey.txt"
+_KEYFILE = mistral_keyfile()
 _keypool_cache: dict = {}  # mode -> classifier instance
 
 _VALID_CLASSIFIERS = frozenset({"yolo", "mistral", "hybrid", "auto"})
@@ -77,7 +78,7 @@ def _get_keypool(classifier: str = None):
         if onnx is None:
             raise RuntimeError(
                 "classifier=yolo but ONNX model missing "
-                f"(expected {_KEYFILE.parent.parent / 'recaptcha' / 'models' / 'recaptcha_cls_s.onnx'})")
+                f"(expected {Path(__file__).parent.parent / 'recaptcha' / 'models' / 'recaptcha_cls_s.onnx'})")
         pool = onnx
         log.info("reCAPTCHA image classifier: YOLO/ONNX only (no Mistral fallback)")
     else:  # hybrid
