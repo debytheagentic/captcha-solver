@@ -149,6 +149,27 @@ async def click_in_frame(page, iframe_selector: str, target_selector: str,
     return cx, cy
 
 
+_CONTEXT_LOST = ("Cannot find context", "Execution context was destroyed",
+                 "Execution context is not available")
+
+
+def _first_line(e: Exception) -> str:
+    return (str(e).splitlines() or [""])[0]
+
+
+async def _settle(page):
+    """Best-effort wait for the document to settle; a page that never does is not fatal."""
+    try:
+        await page.wait_for_load_state("domcontentloaded", timeout=5000)
+    except Exception as e:
+        log.debug("Pre-action settle skipped: %s", _first_line(e))
+
+
+async def _locator_once(page, atype: str, selector: str, value: str, timeout: int):
+    loc = (await resolve_selector(page, selector, timeout)).filter(visible=True).first
+    await _locator_action(loc, atype, selector, value, timeout)
+
+
 async def run_pre_actions(page, actions: list):
     """Execute a list of pre-actions before solving.
 
@@ -157,7 +178,14 @@ async def run_pre_actions(page, actions: list):
     Each selector resolves to its first *visible* match: a page carrying both a hidden
     mobile and a visible desktop copy of the same control is neither a Playwright
     strict-mode error nor a click that waits forever on the hidden copy.
+
+    A page that navigates on load (Auth0 identity pages) replaces the execution context
+    the locator resolved against, so the action dies mid-flight. That failure is retried
+    ONCE after a re-settle, with a freshly resolved locator. Any failure that survives
+    becomes ValueError("pre_action_failed: ...") — the server maps that to 400, so a
+    mis-sequenced pre-action is distinguishable from a dead solver seat.
     """
+    await _settle(page)
     for i, action in enumerate(actions):
         atype = action.get("type", "")
         selector = action.get("selector", "")
@@ -165,8 +193,20 @@ async def run_pre_actions(page, actions: list):
         timeout = action.get("timeout", 10000)
         log.info("Pre-action %d: %s %s", i + 1, atype, (selector or "")[:60])
         if atype in ("click", "fill", "select"):
-            loc = (await resolve_selector(page, selector, timeout)).filter(visible=True).first
-            await _locator_action(loc, atype, selector, value, timeout)
+            try:
+                await _locator_once(page, atype, selector, value, timeout)
+            except Exception as e:
+                if not any(m in str(e) for m in _CONTEXT_LOST):
+                    raise ValueError(
+                        f"pre_action_failed: {atype} {selector}: {_first_line(e)}") from e
+                log.info("Pre-action %d: execution context replaced, retrying %s",
+                         i + 1, selector[:60])
+                await _settle(page)
+                try:
+                    await _locator_once(page, atype, selector, value, timeout)
+                except Exception as e2:
+                    raise ValueError(
+                        f"pre_action_failed: {atype} {selector}: {_first_line(e2)}") from e2
         elif atype == "press":
             await page.keyboard.press(value)
         elif atype == "wait":
