@@ -6,6 +6,7 @@ carries) and the /solve + /health wiring for type=clerk_protect.
 """
 import asyncio
 import shutil
+import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -21,6 +22,16 @@ from server import app
 NODE = shutil.which("node")
 
 client = TestClient(app)
+
+
+@pytest.fixture
+def public_dns(monkeypatch):
+    """Resolve every host to a public IP so /solve never touches the network."""
+    monkeypatch.setattr(
+        "url_guard.socket.getaddrinfo",
+        lambda *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))])
+
 
 _PAGE_URL = "https://example.com/login"
 _UA_146 = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -274,7 +285,7 @@ def test_solve_clerk_protect_raises_without_a_token(monkeypatch, evaluate_result
 
 # ── /solve + /health wiring ──────────────────────────────────────────
 
-def test_solve_endpoint_returns_the_clerk_protect_bundle(monkeypatch):
+def test_solve_endpoint_returns_the_clerk_protect_bundle(monkeypatch, public_dns):
     seen = {}
 
     async def _fake_solve(*, url, proxy, timeout_s, pre_actions):
@@ -302,7 +313,7 @@ def test_solve_endpoint_returns_the_clerk_protect_bundle(monkeypatch):
     assert seen == {"url": _PAGE_URL, "proxy": None, "timeout_s": 30, "pre_actions": None}
 
 
-def test_solve_endpoint_clerk_protect_returns_structured_failure(monkeypatch):
+def test_solve_endpoint_clerk_protect_returns_structured_failure(monkeypatch, public_dns):
     """A failing solve (nav/proxy/timeout) must be a 200 {solved: false, error}, not a 500."""
     async def _boom(*, url, proxy, timeout_s, pre_actions):
         raise RuntimeError("net::ERR_INVALID_AUTH_CREDENTIALS")

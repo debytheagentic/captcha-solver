@@ -611,7 +611,8 @@ async def solve(req: SolveRequest = Body(..., openapi_examples=_SOLVE_EXAMPLES))
     **Error contract (two rules):** a solve that ran but didn't succeed returns **200**
     with `solved:false` + `error` set. A **4xx/5xx** means the request never solved —
     FastAPI's `{detail}` envelope (400 bad input, 408 timeout, 422 schema, 500 crash,
-    502 URL host did not resolve — retried once, then treated as transport failure).
+    502 URL host did not resolve — bounded 3-attempt retry, then treated as transport
+    failure).
     So: 2xx → read `solved`; non-2xx → read `detail`. Never both.
     """
     if req.type not in SUPPORTED:

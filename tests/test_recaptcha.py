@@ -206,7 +206,33 @@ def _solve(url: str):
         "type": "recaptcha", "version": "v2", "sitekey": "6Lx", "url": url})
 
 
-def test_dns_failure_twice_is_502(monkeypatch):
+def test_dns_two_failures_then_success_is_200(monkeypatch):
+    import server
+    import url_guard
+
+    monkeypatch.setattr(server, "_ALLOW_PRIVATE", False)
+    attempts = []
+
+    def _flaky(*args, **kwargs):
+        attempts.append(True)
+        if len(attempts) < 3:
+            raise socket.gaierror(-2, "Name or service not known")
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]
+
+    async def _fake_dispatch(req):
+        return {"type": "recaptcha", "token": "tok"}
+
+    monkeypatch.setattr(url_guard.socket, "getaddrinfo", _flaky)
+    monkeypatch.setattr(url_guard.time, "sleep", lambda *_: None)
+    monkeypatch.setattr(server, "_dispatch", _fake_dispatch)
+
+    resp = _solve("https://flaky-host.example/")
+
+    assert resp.status_code == 200
+    assert len(attempts) == 3
+
+
+def test_dns_three_failures_is_502(monkeypatch):
     import server
     import url_guard
 
@@ -223,7 +249,7 @@ def test_dns_failure_twice_is_502(monkeypatch):
     resp = _solve("https://no-such-host.invalid/")
 
     assert resp.status_code == 502
-    assert len(attempts) == 2
+    assert len(attempts) == 3
     assert "DNS resolution failed" in resp.json()["detail"]
 
 
