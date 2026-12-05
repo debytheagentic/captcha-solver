@@ -74,6 +74,81 @@ async def _locator_action(loc, atype: str, selector: str, value: str, timeout: i
             await impl.select_option(value, timeout=timeout)
 
 
+_HUMANIZE_REJECTIONS = ("isolated-world resolver", "Humanized selector")
+
+
+def _humanize_rejected(e: Exception) -> bool:
+    if "UnsupportedHumanizeSelector" in type(e).__name__:
+        return True
+    msg = str(e)
+    return any(marker in msg for marker in _HUMANIZE_REJECTIONS)
+
+
+async def _frame_box(page, hint: str, selector: str):
+    """Bounding box (main-frame relative) of `selector` in the first frame whose
+    URL contains `hint`; None when no such frame or the element has no box."""
+    for fr in page.frames:
+        try:
+            if hint in (fr.url or ""):
+                box = await fr.locator(selector).bounding_box()
+                if box:
+                    return box
+        except Exception:
+            continue
+    return None
+
+
+async def click_in_frame(page, iframe_selector: str, target_selector: str,
+                         timeout: int = 8000, frame_hint: str = None):
+    """Click `target_selector` inside an iframe, surviving humanize=True.
+
+    Tries the humanized frame_locator path first. When the engine rejects the
+    chained frame selector (UnsupportedHumanizeSelectorError / isolated-world
+    resolver), falls back to a real mouse gesture at the element's centre,
+    measured through page.frames — no blind clicks, no body fallback.
+
+    Returns the gesture coordinates, or None when no click was dispatched.
+    The humanized path reports (0.0, 0.0) if its click point cannot be measured.
+    """
+    hint = frame_hint or "/anchor"
+    try:
+        await page.frame_locator(iframe_selector).locator(target_selector).click(
+            timeout=timeout)
+        box = await _frame_box(page, hint, target_selector)
+        if box:
+            cx = box["x"] + box["width"] / 2.0
+            cy = box["y"] + box["height"] / 2.0
+            log.info("click_in_frame: humanized click %s >> %s at %.0f,%.0f",
+                     iframe_selector, target_selector, cx, cy)
+            return cx, cy
+        log.info("click_in_frame: humanized click %s >> %s (no box to report)",
+                 iframe_selector, target_selector)
+        return 0.0, 0.0
+    except Exception as e:
+        if not _humanize_rejected(e):
+            raise
+        log.info("click_in_frame: humanize rejected %s >> %s (%s); mouse fallback",
+                 iframe_selector, target_selector, str(e).splitlines()[0])
+
+    box = await _frame_box(page, hint, target_selector)
+    if not box:
+        log.warning("click_in_frame: no bounding box for %s in frame %r; not clicking",
+                    target_selector, hint)
+        return None
+    cx = box["x"] + box["width"] / 2.0
+    cy = box["y"] + box["height"] / 2.0
+    dx = min(6.0, box["width"] / 4.0)
+    dy = min(4.0, box["height"] / 4.0)
+    await page.mouse.move(cx - dx, cy - dy, steps=9)
+    await page.mouse.move(cx, cy, steps=4)
+    await page.mouse.down()
+    await asyncio.sleep(0.05)
+    await page.mouse.up()
+    log.info("click_in_frame: mouse gesture at %.0f,%.0f (%s in %s frame)",
+             cx, cy, target_selector, hint)
+    return cx, cy
+
+
 async def run_pre_actions(page, actions: list):
     """Execute a list of pre-actions before solving.
 

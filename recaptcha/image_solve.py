@@ -20,9 +20,12 @@ import logging
 
 from PIL import Image
 
+from common.browser import click_in_frame
+
 log = logging.getLogger(__name__)
 
 _BFRAME = "/bframe"
+_BFRAME_IFRAME = "iframe[title*='recaptcha challenge'], iframe[src*='/bframe']"
 _VERIFY = "#recaptcha-verify-button"
 _MAX_DYNAMIC_ROUNDS = 6
 _CLASSIFY_CONCURRENCY = 4  # cap simultaneous Mistral calls per grid (avoid herd)
@@ -162,25 +165,27 @@ async def solve_image_challenge(page, keypool, max_rounds: int = _MAX_DYNAMIC_RO
         # still press verify — an all-correct 'none' answer is a valid solve
     for _vtry in range(3):
         try:
-            await page.frame_locator(
-                "iframe[title*='recaptcha challenge']").locator(
-                _VERIFY).click(timeout=4000, force=True)
-            break
+            clicked = await click_in_frame(
+                page, _BFRAME_IFRAME, _VERIFY, timeout=4000, frame_hint=_BFRAME)
         except Exception as e:
-            log.warning("verify click attempt %d: %s", _vtry + 1, str(e).splitlines()[0])
-            if _vtry == 2:
-                try:
-                    bf2 = await _find_bframe(page)
-                    if bf2:
-                        await bf2.evaluate(
-                            "() => { const b=document.querySelector('"
-                            "#recaptcha-verify-button'); if(b) b.click(); }")
-                        log.info("verify click: JS fallback succeeded")
-                        break
-                except Exception as e2:
-                    log.warning("verify JS fallback: %s", str(e2).splitlines()[0])
-                return {"ok": False, "error": None}
-            await asyncio.sleep(1)
-            bf = await _find_bframe(page) or bf
+            clicked = None
+            log.warning("verify click attempt %d: %s",
+                        _vtry + 1, str(e).splitlines()[0])
+        if clicked is not None:
+            break
+        if _vtry == 2:
+            try:
+                bf2 = await _find_bframe(page)
+                if bf2:
+                    await bf2.evaluate(
+                        "() => { const b=document.querySelector('"
+                        "#recaptcha-verify-button'); if(b) b.click(); }")
+                    log.info("verify click: JS fallback succeeded")
+                    break
+            except Exception as e2:
+                log.warning("verify JS fallback: %s", str(e2).splitlines()[0])
+            return {"ok": False, "error": None}
+        await asyncio.sleep(1)
+        bf = await _find_bframe(page) or bf
     await asyncio.sleep(3)
     return {"ok": True, "error": None}

@@ -24,7 +24,8 @@ from pathlib import Path
 
 import cloakbrowser
 
-from common.browser import browser_kwargs, run_pre_actions, run_post_fetch, route_glob
+from common.browser import (browser_kwargs, click_in_frame, run_pre_actions,
+                            run_post_fetch, route_glob)
 from .classifier import get_keypool as _get_keypool
 from .image_solve import solve_image_challenge
 
@@ -37,8 +38,8 @@ _solve_lock = asyncio.Lock()
 
 # Address the iframes by title so frame_locator re-resolves them on every action —
 # immune to reCAPTCHA reloading the iframe.
-_ANCHOR_IFRAME = "iframe[title='reCAPTCHA']"
-_BFRAME_IFRAME = "iframe[title*='recaptcha challenge']"
+_ANCHOR_IFRAME = "iframe[title='reCAPTCHA'], iframe[src*='/anchor']"
+_BFRAME_IFRAME = "iframe[title*='recaptcha challenge'], iframe[src*='/bframe']"
 
 # v3 / invisible / Enterprise page: load the render lib then execute(). Built inline
 # (structure differs from the v2 template). Enterprise just swaps in enterprise.js and
@@ -534,14 +535,17 @@ async def solve_recaptcha_v2(sitekey: str, url: str,
                     log.info("v2 attempt %d/%d", attempt, max_attempts)
                     for _ctry in range(3):
                         try:
-                            await page.frame_locator(_ANCHOR_IFRAME).locator(
-                                "#recaptcha-anchor").click(timeout=8000)
-                            break
+                            clicked = await click_in_frame(
+                                page, _ANCHOR_IFRAME, "#recaptcha-anchor",
+                                timeout=8000)
                         except Exception as e:
+                            clicked = None
                             log.warning("checkbox click attempt %d: %s",
                                         _ctry + 1, str(e).splitlines()[0])
-                            if _ctry < 2:
-                                await asyncio.sleep(1)
+                        if clicked is not None:
+                            break
+                        if _ctry < 2:
+                            await asyncio.sleep(1)
 
                     # Poll: checked (no-challenge win) OR an image grid opens.
                     challenge = False
@@ -623,8 +627,8 @@ async def solve_recaptcha_v2_realpage(url: str, sitekey: str = None,
                     await asyncio.sleep(3)
 
                 try:
-                    await page.frame_locator(_ANCHOR_IFRAME).locator(
-                        "#recaptcha-anchor").click(timeout=8000)
+                    await click_in_frame(page, _ANCHOR_IFRAME,
+                                         "#recaptcha-anchor", timeout=8000)
                 except Exception as e:
                     log.warning("realpage checkbox click: %s", str(e).splitlines()[0])
 
