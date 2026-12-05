@@ -74,14 +74,18 @@ async def _locator_action(loc, atype: str, selector: str, value: str, timeout: i
             await impl.select_option(value, timeout=timeout)
 
 
-_HUMANIZE_REJECTIONS = ("isolated-world resolver", "Humanized selector")
+# Reasons the humanized frame_locator click cannot run: the engine rejects the
+# selector chain, or the comma-alternative iframe selector matches more than one
+# frame (Playwright strict mode). Both degrade to the measured mouse gesture.
+_CLICK_FALLBACK_REASONS = ("isolated-world resolver", "Humanized selector",
+                           "strict mode violation")
 
 
-def _humanize_rejected(e: Exception) -> bool:
+def _click_fallback_needed(e: Exception) -> bool:
     if "UnsupportedHumanizeSelector" in type(e).__name__:
         return True
     msg = str(e)
-    return any(marker in msg for marker in _HUMANIZE_REJECTIONS)
+    return any(marker in msg for marker in _CLICK_FALLBACK_REASONS)
 
 
 async def _frame_box(page, hint: str, selector: str):
@@ -104,8 +108,9 @@ async def click_in_frame(page, iframe_selector: str, target_selector: str,
 
     Tries the humanized frame_locator path first. When the engine rejects the
     chained frame selector (UnsupportedHumanizeSelectorError / isolated-world
-    resolver), falls back to a real mouse gesture at the element's centre,
-    measured through page.frames — no blind clicks, no body fallback.
+    resolver), or the iframe selector is ambiguous (Playwright strict mode),
+    falls back to a real mouse gesture at the element's centre, measured through
+    page.frames — no blind clicks, no body fallback.
 
     Returns the gesture coordinates, or None when no click was dispatched.
     The humanized path reports (0.0, 0.0) if its click point cannot be measured.
@@ -125,9 +130,9 @@ async def click_in_frame(page, iframe_selector: str, target_selector: str,
                  iframe_selector, target_selector)
         return 0.0, 0.0
     except Exception as e:
-        if not _humanize_rejected(e):
+        if not _click_fallback_needed(e):
             raise
-        log.info("click_in_frame: humanize rejected %s >> %s (%s); mouse fallback",
+        log.info("click_in_frame: %s >> %s unusable (%s); mouse fallback",
                  iframe_selector, target_selector, str(e).splitlines()[0])
 
     box = await _frame_box(page, hint, target_selector)

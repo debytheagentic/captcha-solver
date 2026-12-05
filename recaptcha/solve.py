@@ -481,6 +481,17 @@ async def _anchor_class(page) -> str:
         return ""
 
 
+_NATIVE_WIDGET_JS = (
+    "() => !!document.querySelector(\".g-recaptcha, "
+    "[name=g-recaptcha-response], iframe[src*='/anchor'], "
+    "iframe[title='reCAPTCHA']\")")
+
+
+async def _has_native_widget(page) -> bool:
+    """True when the real page already renders its own reCAPTCHA widget."""
+    return bool(await page.evaluate(_NATIVE_WIDGET_JS))
+
+
 async def _get_token(page) -> str:
     for _ in range(10):
         token = await page.evaluate(
@@ -533,23 +544,26 @@ async def solve_recaptcha_v2(sitekey: str, url: str,
 
                 for attempt in range(1, max_attempts + 1):
                     log.info("v2 attempt %d/%d", attempt, max_attempts)
+                    clicked = None
+                    click_err = ""
                     for _ctry in range(3):
                         try:
                             clicked = await click_in_frame(
                                 page, _ANCHOR_IFRAME, "#recaptcha-anchor",
                                 timeout=8000)
                         except Exception as e:
-                            clicked = None
+                            click_err = str(e).splitlines()[0] or type(e).__name__
                             log.warning("checkbox click attempt %d: %s",
-                                        _ctry + 1, str(e).splitlines()[0])
+                                        _ctry + 1, click_err)
                         if clicked is not None:
                             break
                         if _ctry < 2:
                             await asyncio.sleep(1)
 
                     # Poll: checked (no-challenge win) OR an image grid opens.
+                    # A click that never dispatched gets 10 s, not the full window.
                     challenge = False
-                    for _ in range(15):
+                    for _ in range(10 if clicked is None else 15):
                         await asyncio.sleep(1)
                         if "recaptcha-checkbox-checked" in await _anchor_class(page):
                             token = await _get_token(page)
@@ -563,6 +577,10 @@ async def solve_recaptcha_v2(sitekey: str, url: str,
                             challenge = True
                             break
 
+                    if clicked is None and not challenge:
+                        return {"error": f"anchor_click_failed: "
+                                         f"{click_err or 'no click dispatched'}",
+                                "elapsed": round(time.monotonic() - t0, 1)}
                     # Image-solve (audio is IP-blocked). Tile classifier: YOLO/Mistral/hybrid.
                     if challenge:
                         img = {}
@@ -616,27 +634,36 @@ async def solve_recaptcha_v2_realpage(url: str, sitekey: str = None,
                 if pre_actions:
                     await run_pre_actions(page, pre_actions)
                     await asyncio.sleep(2)
-                if sitekey:  # inject our widget if the page doesn't embed one
-                    await page.evaluate(
-                        "(k) => { const d=document.createElement('div');"
-                        " d.className='g-recaptcha'; d.setAttribute('data-sitekey',k);"
-                        " document.body.prepend(d);"
-                        " const s=document.createElement('script');"
-                        " s.src='https://www.google.com/recaptcha/api.js';"
-                        " document.head.appendChild(s); }", sitekey)
-                    await asyncio.sleep(3)
+                if sitekey:
+                    if await _has_native_widget(page):
+                        log.info("v2 realpage: reusing the page's native reCAPTCHA widget")
+                    else:  # inject our widget only when the page embeds none
+                        await page.evaluate(
+                            "(k) => { const d=document.createElement('div');"
+                            " d.className='g-recaptcha'; d.setAttribute('data-sitekey',k);"
+                            " document.body.prepend(d);"
+                            " const s=document.createElement('script');"
+                            " s.src='https://www.google.com/recaptcha/api.js';"
+                            " document.head.appendChild(s); }", sitekey)
+                        await asyncio.sleep(3)
 
+                clicked = None
+                click_err = ""
                 try:
-                    await click_in_frame(page, _ANCHOR_IFRAME,
-                                         "#recaptcha-anchor", timeout=8000)
+                    clicked = await click_in_frame(page, _ANCHOR_IFRAME,
+                                                   "#recaptcha-anchor", timeout=8000)
                 except Exception as e:
-                    log.warning("realpage checkbox click: %s", str(e).splitlines()[0])
+                    click_err = str(e).splitlines()[0] or type(e).__name__
+                    log.warning("realpage checkbox click: %s", click_err)
+                if clicked is None and not click_err:
+                    click_err = "no click dispatched"
 
                 token = ""
                 image_attempts = 0
                 image_error = ""
                 max_image_attempts = 4
                 deadline = time.monotonic() + timeout_s
+                grace = 10 if clicked is None else 0
                 while time.monotonic() < deadline:
                     await asyncio.sleep(1)
                     token = await page.evaluate(
@@ -668,6 +695,14 @@ async def solve_recaptcha_v2_realpage(url: str, sitekey: str = None,
                             break
                         # keep polling for residual token / next challenge
                         continue
+
+                    # A failed anchor click with no challenge in 10 s is fatal —
+                    # waiting out timeout_s only burns budget.
+                    if grace:
+                        grace -= 1
+                        if grace == 0 and not await _find_frame(page, "/bframe"):
+                            return {"error": f"anchor_click_failed: {click_err}",
+                                    "elapsed": round(time.monotonic() - t0, 1)}
 
                     if await _audio_blocked(page):
                         break

@@ -5,6 +5,7 @@ No network and no browser launch: every Playwright surface is a local stub.
 """
 import asyncio
 import io
+import logging
 import socket
 import sys
 from pathlib import Path
@@ -267,3 +268,193 @@ def test_private_host_is_400(monkeypatch):
 
     assert resp.status_code == 400
     assert "private/loopback host blocked" in resp.json()["detail"]
+
+
+# ── v2: native anchor reuse, strict-mode degradation, fail-fast ─────
+
+
+class _StrictLocator:
+    async def click(self, **kwargs):
+        raise RuntimeError(
+            "Locator.click: strict mode violation: "
+            "locator(\"iframe[title='reCAPTCHA'], iframe[src*='/anchor']\") "
+            "resolved to 2 elements:\n    1) ...\n    2) ...")
+
+
+class _StrictFrameLocator:
+    def locator(self, selector):
+        return _StrictLocator()
+
+
+class _StrictClickPage(_ClickPage):
+    def frame_locator(self, selector):
+        return _StrictFrameLocator()
+
+
+def test_click_degrades_on_strict_mode_violation():
+    from common.browser import click_in_frame
+
+    page = _StrictClickPage({"x": 100.0, "y": 50.0, "width": 40.0, "height": 20.0})
+
+    assert asyncio.run(click_in_frame(page, "iframe", "#target")) == (120.0, 60.0)
+    assert ("move", 120.0, 60.0) in page.mouse.events
+    assert page.mouse.events[-2:] == [("down",), ("up",)]
+
+
+class _TimeoutLocator:
+    async def click(self, **kwargs):
+        raise TimeoutError("locator.click: Timeout 8000ms exceeded.")
+
+
+class _TimeoutFrameLocator:
+    def locator(self, selector):
+        return _TimeoutLocator()
+
+
+class _TimeoutClickPage(_ClickPage):
+    def frame_locator(self, selector):
+        return _TimeoutFrameLocator()
+
+
+def test_click_still_raises_on_a_genuine_timeout():
+    from common.browser import click_in_frame
+
+    page = _TimeoutClickPage({"x": 100.0, "y": 50.0, "width": 40.0, "height": 20.0})
+
+    with pytest.raises(TimeoutError):
+        asyncio.run(click_in_frame(page, "iframe", "#target"))
+    assert page.mouse.events == []
+
+
+class _SolverContext:
+    async def cookies(self):
+        return []
+
+
+class _SolverPage:
+    def __init__(self, native=True, token=""):
+        self.native = native
+        self.token = token
+        self.evaluate_calls = []
+        self.frames = []
+        self.context = _SolverContext()
+
+    async def goto(self, *a, **k):
+        return None
+
+    async def route(self, *a, **k):
+        return None
+
+    async def evaluate(self, script, arg=None):
+        self.evaluate_calls.append((script, arg))
+        if "document.body.prepend" in script:
+            return None
+        if "#g-recaptcha-response" in script:
+            return self.token
+        return self.native
+
+    async def close(self):
+        return None
+
+    def frame_locator(self, selector):
+        return _AnchorClassFrameLocator()
+
+
+class _AnchorClassLocator:
+    async def get_attribute(self, *a, **k):
+        return ""
+
+
+class _AnchorClassFrameLocator:
+    def locator(self, selector):
+        return _AnchorClassLocator()
+
+
+class _SolverBrowser:
+    def __init__(self, page):
+        self._page = page
+
+    async def new_page(self):
+        return self._page
+
+
+class _SolverLauncher:
+    def __init__(self, browser):
+        self._browser = browser
+
+    async def __aenter__(self):
+        return self._browser
+
+    async def __aexit__(self, *a):
+        return False
+
+
+def _install_solver(monkeypatch, page, click):
+    """Stub the browser launch, tile classifier, and frame click for a solver run."""
+    import cloakbrowser
+    import recaptcha.solve as solve
+
+    async def _launch(**kwargs):
+        return _SolverLauncher(_SolverBrowser(page))
+
+    async def _no_sleep(_seconds):
+        return None
+
+    class _Asyncio:
+        sleep = staticmethod(_no_sleep)
+
+        def __getattr__(self, name):
+            return getattr(asyncio, name)
+
+    monkeypatch.setattr(cloakbrowser, "launch_async", _launch)
+    monkeypatch.setattr(solve, "_get_keypool", lambda classifier=None: None)
+    monkeypatch.setattr(solve, "click_in_frame", click)
+    monkeypatch.setattr(solve, "asyncio", _Asyncio())
+    return solve
+
+
+def test_realpage_reuses_a_native_anchor_widget(monkeypatch, caplog):
+    page = _SolverPage(native=True, token="tok")
+
+    async def _click(*a, **k):
+        return 10.0, 10.0
+
+    solve = _install_solver(monkeypatch, page, _click)
+
+    with caplog.at_level(logging.INFO, logger="recaptcha.solve"):
+        r = asyncio.run(solve.solve_recaptcha_v2_realpage(
+            "https://example.com/", sitekey="6Lx", timeout_s=30))
+
+    assert r["token"] == "tok"
+    assert not any("document.body.prepend" in script
+                   for script, _ in page.evaluate_calls), "injected over a native widget"
+    assert "native reCAPTCHA widget" in caplog.text
+
+
+def test_realpage_fails_fast_after_a_failed_anchor_click(monkeypatch):
+    page = _SolverPage(native=True, token="")
+
+    async def _click(*a, **k):
+        raise TimeoutError("locator.click: Timeout 8000ms exceeded.")
+
+    solve = _install_solver(monkeypatch, page, _click)
+
+    r = asyncio.run(solve.solve_recaptcha_v2_realpage(
+        "https://example.com/", sitekey="6Lx", timeout_s=60))
+
+    assert r["error"].startswith("anchor_click_failed: ")
+    assert "elapsed" in r
+
+
+def test_route_intercept_fails_fast_after_a_failed_anchor_click(monkeypatch):
+    page = _SolverPage(native=False, token="")
+
+    async def _click(*a, **k):
+        raise TimeoutError("locator.click: Timeout 8000ms exceeded.")
+
+    solve = _install_solver(monkeypatch, page, _click)
+
+    r = asyncio.run(solve.solve_recaptcha_v2("6Lx", "https://example.com/"))
+
+    assert r["error"].startswith("anchor_click_failed: ")
+    assert "elapsed" in r
