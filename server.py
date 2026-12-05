@@ -1,20 +1,18 @@
 """Captcha solver HTTP sidecar — unified endpoints."""
 import asyncio
-import ipaddress
 import itertools
 import json
 import logging
 import os
-import socket
 import sys
 import time
 from collections import deque
 from typing import Any, Optional
-from urllib.parse import urlparse
 
 from fastapi import Body, Depends, FastAPI, HTTPException, Query
 from fastapi.security import HTTPBearer
 from pydantic import BaseModel, Field
+from url_guard import assert_public_url
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("captcha-solver")
@@ -115,40 +113,13 @@ def _log_solve(type_: str, sitekey: Optional[str], url: str, result: dict):
     })
 
 
-def _assert_public_url(raw: str, field: str):
-    """Reject non-http(s) schemes and private/loopback/link-local/reserved hosts.
-
-    Guards the SSRF surface: /solve navigates and fetches caller-supplied URLs from
-    the server's browser session (credentials:'include'). ponytail: validate-then-
-    fetch has a DNS-rebinding TOCTOU window; add pinned resolution if it matters.
-    """
-    if not raw:
-        return
-    u = urlparse(raw)
-    if u.scheme not in ("http", "https"):
-        raise HTTPException(400, f"{field}: only http/https URLs allowed")
-    host = u.hostname
-    if not host:
-        raise HTTPException(400, f"{field}: URL has no host")
-    if _ALLOW_PRIVATE:
-        return
-    try:
-        infos = socket.getaddrinfo(host, None)
-    except socket.gaierror:
-        raise HTTPException(400, f"{field}: host does not resolve")
-    for info in infos:
-        ip = ipaddress.ip_address(info[4][0])
-        if (ip.is_private or ip.is_loopback or ip.is_link_local
-                or ip.is_reserved or ip.is_multicast or ip.is_unspecified):
-            raise HTTPException(400, f"{field}: private/loopback host blocked")
-
-
 def _validate_urls(req: "SolveRequest"):
-    _assert_public_url(req.url, "url")
-    _assert_public_url(req.verify_url, "verify_url")
-    _assert_public_url(req.page_url, "page_url")
+    # _ALLOW_PRIVATE stays here: tests toggle it on this module at call time.
+    assert_public_url(req.url, "url", _ALLOW_PRIVATE)
+    assert_public_url(req.verify_url, "verify_url", _ALLOW_PRIVATE)
+    assert_public_url(req.page_url, "page_url", _ALLOW_PRIVATE)
     for pf in (req.post_fetch or []):
-        _assert_public_url(pf.url, "post_fetch.url")
+        assert_public_url(pf.url, "post_fetch.url", _ALLOW_PRIVATE)
 
 
 class PreAction(BaseModel):
@@ -362,6 +333,7 @@ _SOLVE_ERROR_RESPONSES = {
     400: {"model": ErrorResponse, "description": "Bad request — unsupported type, missing sitekey for a widget type, or an SSRF-rejected URL"},
     408: {"model": ErrorResponse, "description": "Global deadline (timeout_s) exceeded before a result"},
     500: {"model": ErrorResponse, "description": "Unhandled solver error"},
+    502: {"model": ErrorResponse, "description": "URL host failed DNS resolution after one retry — transport failure, not bad input"},
 }
 
 
@@ -638,7 +610,8 @@ async def solve(req: SolveRequest = Body(..., openapi_examples=_SOLVE_EXAMPLES))
 
     **Error contract (two rules):** a solve that ran but didn't succeed returns **200**
     with `solved:false` + `error` set. A **4xx/5xx** means the request never solved —
-    FastAPI's `{detail}` envelope (400 bad input, 408 timeout, 422 schema, 500 crash).
+    FastAPI's `{detail}` envelope (400 bad input, 408 timeout, 422 schema, 500 crash,
+    502 URL host did not resolve — retried once, then treated as transport failure).
     So: 2xx → read `solved`; non-2xx → read `detail`. Never both.
     """
     if req.type not in SUPPORTED:
