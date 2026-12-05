@@ -32,11 +32,24 @@ challenge. This is the one path that discards already-clicked tiles.
 Vision-solve is never 100% (reCAPTCHA images are deliberately ambiguous); success is
 judged by reCAPTCHA accepting the submit (checkbox -> checked / token appears), not by
 our own confidence. Caller retries on failure.
+
+Evidence capture (opt-in, observation only): with SOLVER_IMAGE_DEBUG=1 each grid
+pass writes a `pass-NN/` directory under SOLVER_IMAGE_DEBUG_DIR (default
+`/tmp/solver-image-debug`) holding the raw grid screenshot, one crop per
+classified tile, and `pass-NN.json` (target, grid size, table/tile boxes,
+verdicts, positives, classifier, attempt). After tile clicks it adds
+`clicks.json` (tiles found, clicked, raised, out of range) to that pass, and
+`verify.json` with the anchor iframe class after verify. Off by default and
+zero behaviour change when off; at most `_DEBUG_MAX_PASSES` pass directories
+per process; capture errors are logged at DEBUG and never escape.
 """
 import asyncio
 import base64
 import io
+import json
 import logging
+import os
+from pathlib import Path
 
 from PIL import Image
 
@@ -50,6 +63,11 @@ _VERIFY = "#recaptcha-verify-button"
 _MAX_DYNAMIC_ROUNDS = 6
 _CLASSIFY_CONCURRENCY = 4  # cap simultaneous Mistral calls per grid (avoid herd)
 _MAX_SECOND_OPINIONS = 1  # Mistral rescue passes per solve; 0-positive grids only
+_DEBUG_ENV = "SOLVER_IMAGE_DEBUG"
+_DEBUG_DIR_ENV = "SOLVER_IMAGE_DEBUG_DIR"
+_DEBUG_DIR_DEFAULT = "/tmp/solver-image-debug"
+_DEBUG_MAX_PASSES = 12  # pass directories per process; bounds evidence on disk
+_debug_passes = 0       # process-wide count of pass directories opened
 
 
 async def _find_bframe(page):
@@ -78,8 +96,136 @@ async def _challenge_meta(bf) -> dict:
     }""")
 
 
+def _err_line(e: Exception) -> str:
+    return (str(e).splitlines() or [""])[0]
+
+
+class _PassCapture:
+    """One grid pass's artifact set. Every write is best-effort."""
+
+    def __init__(self, path: Path, meta: dict):
+        self.path = path
+        self.meta = meta
+
+    def _bytes(self, name: str, data: bytes):
+        try:
+            (self.path / name).write_bytes(data)
+        except Exception as e:
+            log.debug("image debug capture %s: %s", name, _err_line(e))
+
+    def _json(self, name: str, obj: dict):
+        try:
+            (self.path / name).write_text(json.dumps(obj, indent=2))
+        except Exception as e:
+            log.debug("image debug capture %s: %s", name, _err_line(e))
+
+    def save(self, grid_png: bytes, img: Image.Image, n: int, tw: int, th: int,
+             table_box, tile_boxes: list, results: list, positives: list):
+        self._bytes("grid.png", grid_png)
+        tiles = []
+        for idx, verdict in results:
+            r, c = divmod(idx, n)
+            buf = io.BytesIO()
+            img.crop((c * tw, r * th, (c + 1) * tw, (r + 1) * th)).save(buf, "PNG")
+            self._bytes(f"tile-{idx:02d}.png", buf.getvalue())
+            tiles.append({"index": idx,
+                          "box": tile_boxes[idx] if idx < len(tile_boxes) else None,
+                          "verdict": verdict})
+        self._json(f"{self.path.name}.json", {
+            **self.meta, "table_box": table_box, "tiles": tiles,
+            "positives": list(positives)})
+
+
+class _Capture:
+    """Opt-in evidence writer for one solve. Never raises out of a write."""
+
+    def __init__(self, root: Path):
+        self.root = root
+        self.last: _PassCapture | None = None
+
+    def open_pass(self, meta: dict) -> _PassCapture | None:
+        global _debug_passes
+        if _debug_passes >= _DEBUG_MAX_PASSES:
+            log.debug("image debug capture: cap of %d pass directories reached",
+                      _DEBUG_MAX_PASSES)
+            return None
+        _debug_passes += 1
+        cap = _PassCapture(self.root / f"pass-{_debug_passes:02d}", meta)
+        try:
+            cap.path.mkdir(parents=True, exist_ok=True)
+        except Exception as e:
+            log.debug("image debug capture dir: %s", _err_line(e))
+            return None
+        self.last = cap
+        return cap
+
+    def record_clicks(self, found: int, clicked: list, raised: list,
+                      out_of_range: list):
+        if self.last is not None:
+            self.last._json("clicks.json", {
+                "tiles_found": found, "clicked": clicked, "raised": raised,
+                "out_of_range": out_of_range})
+
+    def record_verify(self, anchor_class):
+        try:
+            self.root.joinpath("verify.json").write_text(json.dumps({
+                "anchor_iframe_class": anchor_class,
+                "pass": self.last.path.name if self.last else None}, indent=2))
+        except Exception as e:
+            log.debug("image debug capture verify: %s", _err_line(e))
+
+
+def _debug_capture() -> _Capture | None:
+    if os.getenv(_DEBUG_ENV, "0").strip() != "1":
+        return None
+    root = Path(os.getenv(_DEBUG_DIR_ENV) or _DEBUG_DIR_DEFAULT)
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+    except Exception as e:
+        log.debug("image debug capture root: %s", _err_line(e))
+        return None
+    return _Capture(root)
+
+
+def _classifier_name(clf, target: str) -> str:
+    """Which judge produced these verdicts: `onnx`, `mistral` or `second-opinion`."""
+    if hasattr(clf, "onnx"):  # HybridClassifier: ONNX for known targets only
+        from .onnx_classifier import _normalize_target
+        return "onnx" if _normalize_target(target) is not None else "mistral"
+    if hasattr(clf, "sess") or "onnx" in type(clf).__name__.lower():
+        return "onnx"
+    return "mistral"
+
+
+async def _tile_boxes(bf, count: int) -> list:
+    try:
+        handles = await _tiles(bf)
+    except Exception as e:
+        log.debug("image debug capture tiles: %s", _err_line(e))
+        return [None] * count
+    boxes = []
+    for h in handles[:count]:
+        try:
+            boxes.append(await h.bounding_box())
+        except Exception:
+            boxes.append(None)
+    return boxes
+
+
+async def _anchor_class(page):
+    try:
+        return await page.evaluate("""() => {
+            const f = document.querySelector("iframe[src*='/anchor']");
+            return f ? f.getAttribute('class') : null;
+        }""")
+    except Exception as e:
+        log.debug("image debug capture anchor class: %s", _err_line(e))
+        return None
+
+
 async def _classify_grid(bf, keypool, target: str, n: int,
-                         classifier=None) -> tuple[list, bool]:
+                         classifier=None, *, capture=None, dynamic: bool = False,
+                         attempt=None) -> tuple[list, bool]:
     """Screenshot the grid, slice into n*n tiles, classify each concurrently.
 
     `classifier` (default: keypool) lets the second-opinion pass re-judge the same
@@ -125,6 +271,23 @@ async def _classify_grid(bf, keypool, target: str, n: int,
     results = await asyncio.gather(*tasks)
     positives = [idx for idx, verdict in results if verdict]
     unjudgeable = any(verdict is None for _, verdict in results)
+    if capture is not None:
+        pass_cap = capture.open_pass({
+            "target": target, "n": n, "dynamic": dynamic, "attempt": attempt,
+            "classifier": ("second-opinion" if classifier is not None
+                           else _classifier_name(keypool, target)),
+            "grid_size": [W, H],
+        })
+        if pass_cap is not None:
+            try:
+                try:
+                    table_box = await table.bounding_box()
+                except Exception:
+                    table_box = None
+                pass_cap.save(grid_png, img, n, tw, th, table_box,
+                              await _tile_boxes(bf, n * n), results, positives)
+            except Exception as e:
+                log.debug("image debug capture pass: %s", _err_line(e))
     return positives, unjudgeable
 
 
@@ -169,6 +332,7 @@ async def solve_image_challenge(page, keypool, max_rounds: int = _MAX_DYNAMIC_RO
     when the target cannot be judged and no fallback exists — in that case VERIFY is
     NOT pressed, because a blind submit would only burn the attempt.
     """
+    capture = _debug_capture()
     bf = await _find_bframe(page)
     if not bf:
         return {"ok": False, "error": None}
@@ -197,7 +361,9 @@ async def solve_image_challenge(page, keypool, max_rounds: int = _MAX_DYNAMIC_RO
     second_pool = _second_opinion_pool(keypool, target)
     second_opinions = 0
     for rnd in range(rounds):
-        positives, unjudgeable = await _classify_grid(bf, keypool, target, n)
+        positives, unjudgeable = await _classify_grid(
+            bf, keypool, target, n, capture=capture,
+            dynamic=meta["dynamic"], attempt=None)
         if unjudgeable:
             log.warning("unsupported_target %r: no class mapping for the tile "
                         "classifier and no Mistral pool — refusing without verify",
@@ -210,7 +376,8 @@ async def solve_image_challenge(page, keypool, max_rounds: int = _MAX_DYNAMIC_RO
                      "with Mistral", rnd + 1, rounds, n * n, target)
             try:
                 positives, _ = await _classify_grid(
-                    bf, keypool, target, n, classifier=second_pool)
+                    bf, keypool, target, n, classifier=second_pool,
+                    capture=capture, dynamic=meta["dynamic"], attempt=None)
             except Exception as e:
                 positives = []
                 log.warning("second opinion failed (%s) — keeping the ONNX verdict "
@@ -223,13 +390,20 @@ async def solve_image_challenge(page, keypool, max_rounds: int = _MAX_DYNAMIC_RO
         if not positives:
             break
         tiles = await _tiles(bf)
+        clicked, raised, out_of_range = [], [], []
         for idx in positives:
             if idx < len(tiles):
                 try:
                     await tiles[idx].click(timeout=3000)
                     clicked_any = True
+                    clicked.append(idx)
                 except Exception as e:
+                    raised.append(idx)
                     log.debug("tile %d click: %s", idx, str(e).splitlines()[0])
+            else:
+                out_of_range.append(idx)
+        if capture is not None:
+            capture.record_clicks(len(tiles), clicked, raised, out_of_range)
         if not meta["dynamic"]:
             break
         await asyncio.sleep(2.5)  # let reloaded tiles settle before re-classifying
@@ -259,8 +433,12 @@ async def solve_image_challenge(page, keypool, max_rounds: int = _MAX_DYNAMIC_RO
                     break
             except Exception as e2:
                 log.warning("verify JS fallback: %s", str(e2).splitlines()[0])
+            if capture is not None:
+                capture.record_verify(await _anchor_class(page))
             return {"ok": False, "error": None}
         await asyncio.sleep(1)
         bf = await _find_bframe(page) or bf
+    if capture is not None:
+        capture.record_verify(await _anchor_class(page))
     await asyncio.sleep(3)
     return {"ok": True, "error": None}
