@@ -4,7 +4,9 @@ fastapi
 uvicorn
 pydantic
 # Pin 0.6.5: 0.7.x raises CloakBrowserLicenseError without a license key; 0.6.5 runs the free binary (v146).
+# It imports playwright._impl._js_handle, dropped in newer playwright — move these two pins together.
 cloakbrowser==0.6.5
+playwright==1.64.1
 httpx
 # turnstile hybrid offload: POSTs bursts to the secondary solver pool (turnstile/offload.py).
 # (FastAPI/starlette already pull httpx in transitively; declared here because we import it.)
