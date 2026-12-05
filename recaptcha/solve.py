@@ -19,78 +19,16 @@ heavily penalised surface.
 """
 import asyncio
 import logging
-import os
 import time
 from pathlib import Path
 
 import cloakbrowser
 
 from common.browser import browser_kwargs, run_pre_actions, run_post_fetch, route_glob
-from common.keys import mistral_keyfile
-from common.mistral import KeyPool
+from .classifier import get_keypool as _get_keypool
 from .image_solve import solve_image_challenge
 
 log = logging.getLogger(__name__)
-
-_KEYFILE = mistral_keyfile()
-_keypool_cache: dict = {}  # mode -> classifier instance
-
-_VALID_CLASSIFIERS = frozenset({"yolo", "mistral", "hybrid", "auto"})
-
-
-def _build_keypool():
-    model = os.getenv("RECAPTCHA_MISTRAL_MODEL", "mistral-medium-latest")
-    # vary the start offset by pid so concurrent procs don't hammer key #0
-    return KeyPool(str(_KEYFILE), model=model, start_index=os.getpid())
-
-
-def _get_keypool(classifier: str = None):
-    """Lazy tile classifier for the image challenge.
-
-    `classifier` (optional body param on /solve):
-      - None / "auto"  — ONNX hybrid if model present, else pure Mistral (default)
-      - "hybrid"       — ONNX-first + Mistral fallback for unknown targets
-      - "yolo"         — pure local ONNX, no Mistral (fails if model missing)
-      - "mistral"      — pure Mistral vision, skip ONNX
-
-    Named _get_keypool for call-site compatibility; the returned object only needs a
-    .classify(image_b64, target) -> bool method (KeyPool / OnnxClassifier /
-    HybridClassifier all provide it). Cached per resolved mode.
-    """
-    mode = (classifier or "auto").strip().lower()
-    if mode not in _VALID_CLASSIFIERS:
-        raise ValueError(
-            f"classifier must be one of {sorted(_VALID_CLASSIFIERS)}, got {classifier!r}")
-
-    from .onnx_classifier import get_classifier, HybridClassifier
-    onnx = get_classifier()
-
-    if mode == "auto":
-        mode = "hybrid" if onnx is not None else "mistral"
-
-    if mode in _keypool_cache:
-        return _keypool_cache[mode]
-
-    if mode == "mistral":
-        pool = _build_keypool()
-        log.info("reCAPTCHA image classifier: Mistral only")
-    elif mode == "yolo":
-        if onnx is None:
-            raise RuntimeError(
-                "classifier=yolo but ONNX model missing "
-                f"(expected {Path(__file__).parent.parent / 'recaptcha' / 'models' / 'recaptcha_cls_s.onnx'})")
-        pool = onnx
-        log.info("reCAPTCHA image classifier: YOLO/ONNX only (no Mistral fallback)")
-    else:  # hybrid
-        if onnx is None:
-            pool = _build_keypool()
-            log.info("reCAPTCHA image classifier: Mistral only (hybrid requested, no ONNX model)")
-        else:
-            pool = HybridClassifier(onnx, _build_keypool())
-            log.info("reCAPTCHA image classifier: ONNX hybrid (Mistral fallback)")
-
-    _keypool_cache[mode] = pool
-    return pool
 
 _TEMPLATE_PATH = Path(__file__).parent / "template.html"
 _HTML_TEMPLATE = _TEMPLATE_PATH.read_text()
@@ -462,6 +400,7 @@ async def solve_recaptcha_invisible_realpage(
                 deadline = time.monotonic() + timeout_s
                 last_err = ""
                 image_attempts = 0
+                image_error = ""
                 max_image_attempts = 4
                 while time.monotonic() < deadline:
                     await asyncio.sleep(1)
@@ -486,7 +425,10 @@ async def solve_recaptcha_invisible_realpage(
                         log.info("invisible realpage: bframe image challenge detected "
                                  "(attempt %d/%d)", image_attempts, max_image_attempts)
                         try:
-                            await solve_image_challenge(page, keypool)
+                            img = await solve_image_challenge(page, keypool)
+                            if img.get("error"):
+                                return {"error": img["error"],
+                                        "elapsed": round(time.monotonic() - t0, 1)}
                         except Exception as e:
                             log.warning("invisible image-solve: %s",
                                         str(e).splitlines()[0])
@@ -619,10 +561,14 @@ async def solve_recaptcha_v2(sitekey: str, url: str,
 
                     # Image-solve (audio is IP-blocked). Tile classifier: YOLO/Mistral/hybrid.
                     if challenge:
+                        img = {}
                         try:
-                            await solve_image_challenge(page, keypool)
+                            img = await solve_image_challenge(page, keypool)
                         except Exception as e:
                             log.warning("image-solve: %s", str(e).splitlines()[0])
+                        if img.get("error"):
+                            return {"error": img["error"],
+                                    "elapsed": round(time.monotonic() - t0, 1)}
                         token = await _get_token(page)
                         if token:
                             return {"token": token, "attempts": attempt,
@@ -684,6 +630,7 @@ async def solve_recaptcha_v2_realpage(url: str, sitekey: str = None,
 
                 token = ""
                 image_attempts = 0
+                image_error = ""
                 max_image_attempts = 4
                 deadline = time.monotonic() + timeout_s
                 while time.monotonic() < deadline:
@@ -703,13 +650,17 @@ async def solve_recaptcha_v2_realpage(url: str, sitekey: str = None,
                         log.info("v2 realpage: bframe image challenge detected "
                                  "(attempt %d/%d)", image_attempts, max_image_attempts)
                         try:
-                            await solve_image_challenge(page, keypool)
+                            img = await solve_image_challenge(page, keypool)
+                            if img.get("error"):
+                                image_error = img["error"]
                         except Exception as e:
                             log.warning("v2 realpage image-solve: %s",
                                         str(e).splitlines()[0])
                         await asyncio.sleep(2)
                         token = await _get_token(page)
                         if token:
+                            break
+                        if image_error:
                             break
                         # keep polling for residual token / next challenge
                         continue
@@ -722,7 +673,9 @@ async def solve_recaptcha_v2_realpage(url: str, sitekey: str = None,
                 result = {"token": token, "verify_success": bool(token),
                           "cookies": cookies, "method": method,
                           "elapsed": round(time.monotonic() - t0, 1)}
-                if not token and await _audio_blocked(page):
+                if not token and image_error:
+                    result["error"] = image_error
+                elif not token and await _audio_blocked(page):
                     result["error"] = "audio-blocked"
                 elif not token and image_attempts:
                     result["error"] = f"image challenge attempted {image_attempts}x (no token)"

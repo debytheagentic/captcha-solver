@@ -54,14 +54,16 @@ async def _challenge_meta(bf) -> dict:
     }""")
 
 
-async def _classify_grid(bf, keypool, target: str, n: int) -> list:
+async def _classify_grid(bf, keypool, target: str, n: int) -> tuple[list, bool]:
     """Screenshot the grid, slice into n*n tiles, classify each concurrently.
 
-    Returns the list of tile indices (row-major) classified as containing target.
+    Returns (positive tile indices, unjudgeable). `unjudgeable` is True when the
+    classifier returned None for any tile — it could not decide, which must not be
+    mistaken for "no" (e.g. an out-of-vocabulary target with no Mistral fallback).
     """
     table = await bf.query_selector("table")
     if not table:
-        return []
+        return [], False
     try:
         await asyncio.wait_for(table.wait_for_element_state("stable", timeout=3000),
                                timeout=5)
@@ -75,7 +77,7 @@ async def _classify_grid(bf, keypool, target: str, n: int) -> list:
             grid_png = await asyncio.wait_for(bf.screenshot(), timeout=10)
         except Exception:
             log.warning("frame screenshot also failed")
-            return []
+            return [], False
     img = Image.open(io.BytesIO(grid_png)).convert("RGB")
     W, H = img.size
     tw, th = W // n, H // n
@@ -87,27 +89,34 @@ async def _classify_grid(bf, keypool, target: str, n: int) -> list:
         buf = io.BytesIO(); tile.save(buf, "PNG")
         b64 = base64.b64encode(buf.getvalue()).decode()
         async with sem:  # bound concurrent Mistral calls (thread-pool + rate)
-            yes = await asyncio.to_thread(keypool.classify, b64, target)
-        return idx if yes else None
+            verdict = await asyncio.to_thread(keypool.classify, b64, target)
+        return idx, verdict
 
     tasks = [judge(r * n + c, r, c) for r in range(n) for c in range(n)]
     results = await asyncio.gather(*tasks)
-    return [i for i in results if i is not None]
+    positives = [idx for idx, verdict in results if verdict]
+    unjudgeable = any(verdict is None for _, verdict in results)
+    return positives, unjudgeable
 
 
 async def _tiles(bf):
     return await bf.query_selector_all("td[role=button], .rc-imageselect-tile")
 
 
-async def solve_image_challenge(page, keypool, max_rounds: int = _MAX_DYNAMIC_ROUNDS) -> bool:
-    """Run the image challenge to a submit. Returns True if we pressed verify
-    without an obvious error (caller confirms via token/checkbox)."""
+async def solve_image_challenge(page, keypool, max_rounds: int = _MAX_DYNAMIC_ROUNDS) -> dict:
+    """Run the image challenge to a submit.
+
+    Returns {"ok": bool, "error": str | None}. `ok` is True when we pressed verify
+    without an obvious error (caller confirms via token/checkbox). `error` is set
+    when the target cannot be judged and no fallback exists — in that case VERIFY is
+    NOT pressed, because a blind submit would only burn the attempt.
+    """
     bf = await _find_bframe(page)
     if not bf:
-        return False
+        return {"ok": False, "error": None}
     meta = await _challenge_meta(bf)
     if not meta.get("has_table") or not meta.get("target"):
-        log.info("no image grid present"); return False
+        log.info("no image grid present"); return {"ok": False, "error": None}
     # Grid size drives tile slicing — a mis-read (rows=0 on a stale/reloading bframe)
     # would slice a 4x4 as 3x3. Re-read once before falling back, then skip if still 0.
     n = meta["rows"]
@@ -117,7 +126,7 @@ async def solve_image_challenge(page, keypool, max_rounds: int = _MAX_DYNAMIC_RO
         n = meta.get("rows") or 0
         if not n:
             log.warning("grid rows unreadable — skipping to avoid mis-slice")
-            return False
+            return {"ok": False, "error": None}
     target = meta["target"]
     log.info("image challenge: target=%r grid=%dx%d dynamic=%s",
              target, n, meta["cols"], meta["dynamic"])
@@ -125,7 +134,12 @@ async def solve_image_challenge(page, keypool, max_rounds: int = _MAX_DYNAMIC_RO
     rounds = max_rounds if meta["dynamic"] else 1
     clicked_any = False
     for rnd in range(rounds):
-        positives = await _classify_grid(bf, keypool, target, n)
+        positives, unjudgeable = await _classify_grid(bf, keypool, target, n)
+        if unjudgeable:
+            err = f"unsupported_target: {target}"
+            log.warning("cannot judge target %r with the available classifier — "
+                        "aborting image attempt without pressing verify", target)
+            return {"ok": False, "error": err}
         log.info("round %d/%d: %d/%d tiles match %r -> %s",
                  rnd + 1, rounds, len(positives), n * n, target, positives)
         if not positives:
@@ -165,8 +179,8 @@ async def solve_image_challenge(page, keypool, max_rounds: int = _MAX_DYNAMIC_RO
                         break
                 except Exception as e2:
                     log.warning("verify JS fallback: %s", str(e2).splitlines()[0])
-                return False
+                return {"ok": False, "error": None}
             await asyncio.sleep(1)
             bf = await _find_bframe(page) or bf
     await asyncio.sleep(3)
-    return True
+    return {"ok": True, "error": None}

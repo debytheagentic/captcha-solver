@@ -1,7 +1,7 @@
 """Local ONNX tile classifier — drop-in replacement for the Mistral KeyPool in the
 reCAPTCHA image-challenge path.
 
-Exposes `.classify(image_b64, target) -> bool` with the SAME signature as
+Exposes `.classify(image_b64, target) -> bool | None` with the SAME signature as
 `common.mistral.KeyPool.classify`, so `image_solve._classify_grid` swaps one for the
 other with no other change. The model is a yolov8n-cls (14-class) trained on the
 reCAPTCHA tile dataset; inference is CPU-only and thread-limited to 2 cores (no spike),
@@ -116,18 +116,19 @@ class OnnxClassifier:
         return self.names[idx], float(out[idx])
 
     def classify(self, image_b64: str, target: str,
-                 max_keys: int = 8, timeout: int = 40) -> bool:
-        """Yes/no: does this tile contain `target`? Signature matches KeyPool.classify
+                 max_keys: int = 8, timeout: int = 40) -> bool | None:
+        """Does this tile contain `target`? Signature matches KeyPool.classify
         (max_keys/timeout accepted and ignored — kept for drop-in compatibility).
 
+        Returns True/False when the target maps to one of the model's classes, and
+        None when it does not — the caller must not treat "cannot judge" as "no".
         A tile is a match iff the model's argmax equals the normalized target class
-        AND its softmax prob clears the threshold. If the target can't be mapped to a
-        known class, returns False (caller should fall back to Mistral for that target).
+        AND its softmax prob clears the threshold.
         """
         want = _normalize_target(target)
         if want is None:
-            log.warning("target %r not in known classes — no ONNX match", target)
-            return False
+            log.debug("target %r outside ONNX classes — cannot judge", target)
+            return None
         try:
             pred, conf = self.predict(image_b64)
         except Exception as e:
@@ -150,15 +151,14 @@ class HybridClassifier:
         self.keypool = keypool  # may be None if Mistral unavailable
 
     def classify(self, image_b64: str, target: str,
-                 max_keys: int = 8, timeout: int = 40) -> bool:
+                 max_keys: int = 8, timeout: int = 40) -> bool | None:
         if _normalize_target(target) is not None:
             return self.onnx.classify(image_b64, target, max_keys, timeout)
         # unknown target -> Mistral fallback (if configured)
         if self.keypool is not None:
             return self.keypool.classify(image_b64, target, max_keys, timeout)
-        log.warning("target %r unknown and no Mistral fallback — treating as no-match",
-                    target)
-        return False
+        log.debug("target %r unknown and no Mistral fallback — cannot judge", target)
+        return None
 
 
 _classifier = None
