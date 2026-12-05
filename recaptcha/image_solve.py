@@ -1,13 +1,33 @@
-"""Solve the reCAPTCHA v2 IMAGE challenge with a vision model.
+"""Solve the reCAPTCHA v2 IMAGE challenge with a tile classifier.
 
 The audio fallback is IP-blocked, but the image grid opens normally. We screenshot
-the grid, slice it into tiles, ask the Mistral key-pool yes/no per tile, click the
-positives, and submit. Handles the three layouts:
+the grid, slice it into tiles, classify each yes/no, click the positives, and
+submit. Handles the three layouts:
 
   - 3x3 / 4x4 static : classify every tile once, click matches, verify.
   - dynamic (3x3)    : after a match is clicked the tile reloads a new image, so we
                        loop — classify, click new matches, wait for reload — until a
                        round finds nothing new (or a round cap), then verify.
+
+Classifier policy: ONNX is the first pass for in-vocabulary targets. When an
+ONNX-judged pass finds ZERO positives and the classifier carries a Mistral pool
+(HybridClassifier), one bounded second-opinion pass re-judges the SAME grid with
+Mistral and its positives drive the clicks. Out-of-vocabulary targets already went
+to Mistral on the first pass, so they are never re-run. At most
+`_MAX_SECOND_OPINIONS` rescue passes run per solve; a pass with any positive tile
+never calls Mistral.
+
+Refusals never press verify:
+  - `unsupported_target: <prompt>` — the target has no class mapping AND no Mistral
+    pool, so the grid cannot be judged. Logged "no class mapping ... no Mistral".
+  - grid/target unreadable — no table, no prompt text, or rows still 0. Logged
+    "image challenge unreadable", a separate cause an operator can tell apart.
+
+Dynamic-grid decision: if a LATER round of a dynamic grid becomes unjudgeable after
+earlier rounds clicked tiles, we still refuse (no verify). The target may have
+changed between rounds or the classifier lost its mapping; a blind submit would
+contradict the honest-refusal contract, and the caller already retries with a fresh
+challenge. This is the one path that discards already-clicked tiles.
 
 Vision-solve is never 100% (reCAPTCHA images are deliberately ambiguous); success is
 judged by reCAPTCHA accepting the submit (checkbox -> checked / token appears), not by
@@ -29,6 +49,7 @@ _BFRAME_IFRAME = "iframe[title*='recaptcha challenge'], iframe[src*='/bframe']"
 _VERIFY = "#recaptcha-verify-button"
 _MAX_DYNAMIC_ROUNDS = 6
 _CLASSIFY_CONCURRENCY = 4  # cap simultaneous Mistral calls per grid (avoid herd)
+_MAX_SECOND_OPINIONS = 1  # Mistral rescue passes per solve; 0-positive grids only
 
 
 async def _find_bframe(page):
@@ -57,8 +78,12 @@ async def _challenge_meta(bf) -> dict:
     }""")
 
 
-async def _classify_grid(bf, keypool, target: str, n: int) -> tuple[list, bool]:
+async def _classify_grid(bf, keypool, target: str, n: int,
+                         classifier=None) -> tuple[list, bool]:
     """Screenshot the grid, slice into n*n tiles, classify each concurrently.
+
+    `classifier` (default: keypool) lets the second-opinion pass re-judge the same
+    grid with the Mistral pool instead of the ONNX-first object.
 
     Returns (positive tile indices, unjudgeable). `unjudgeable` is True when the
     classifier returned None for any tile — it could not decide, which must not be
@@ -92,7 +117,8 @@ async def _classify_grid(bf, keypool, target: str, n: int) -> tuple[list, bool]:
         buf = io.BytesIO(); tile.save(buf, "PNG")
         b64 = base64.b64encode(buf.getvalue()).decode()
         async with sem:  # bound concurrent Mistral calls (thread-pool + rate)
-            verdict = await asyncio.to_thread(keypool.classify, b64, target)
+            verdict = await asyncio.to_thread((classifier or keypool).classify,
+                                              b64, target)
         return idx, verdict
 
     tasks = [judge(r * n + c, r, c) for r in range(n) for c in range(n)]
@@ -100,6 +126,35 @@ async def _classify_grid(bf, keypool, target: str, n: int) -> tuple[list, bool]:
     positives = [idx for idx, verdict in results if verdict]
     unjudgeable = any(verdict is None for _, verdict in results)
     return positives, unjudgeable
+
+
+def _second_opinion_pool(keypool, target: str):
+    """The Mistral pool that may re-judge an ONNX-negative grid, or None.
+
+    Only ONNX-first verdicts get rescued: an out-of-vocabulary target already
+    went to Mistral on the first pass, so re-running the same pool would just
+    double cost. A bare OnnxClassifier carries no pool. Never builds a pool:
+    absence stays absence.
+    """
+    pool = getattr(keypool, "keypool", None)
+    if pool is None:
+        return None
+    from .onnx_classifier import _normalize_target
+    return pool if _normalize_target(target) is not None else None
+
+
+def image_failure(img: dict, elapsed: float) -> dict | None:
+    """Uniform error surface for an image-solve result.
+
+    Returns {"error", "elapsed"} when the challenge refused (e.g.
+    `unsupported_target: <prompt>`), else None. Callers return that dict directly;
+    the server maps it to 200 + solved:false. Exceptions inside
+    solve_image_challenge are caught and logged by the caller instead.
+    """
+    err = (img or {}).get("error")
+    if not err:
+        return None
+    return {"error": err, "elapsed": elapsed}
 
 
 async def _tiles(bf):
@@ -119,7 +174,9 @@ async def solve_image_challenge(page, keypool, max_rounds: int = _MAX_DYNAMIC_RO
         return {"ok": False, "error": None}
     meta = await _challenge_meta(bf)
     if not meta.get("has_table") or not meta.get("target"):
-        log.info("no image grid present"); return {"ok": False, "error": None}
+        log.info("image challenge unreadable: no grid or no target text — "
+                 "refusing without verify")
+        return {"ok": False, "error": None}
     # Grid size drives tile slicing — a mis-read (rows=0 on a stale/reloading bframe)
     # would slice a 4x4 as 3x3. Re-read once before falling back, then skip if still 0.
     n = meta["rows"]
@@ -128,7 +185,8 @@ async def solve_image_challenge(page, keypool, max_rounds: int = _MAX_DYNAMIC_RO
         meta = await _challenge_meta(bf)
         n = meta.get("rows") or 0
         if not n:
-            log.warning("grid rows unreadable — skipping to avoid mis-slice")
+            log.warning("image challenge unreadable: grid rows still 0 after "
+                        "re-read — refusing without verify")
             return {"ok": False, "error": None}
     target = meta["target"]
     log.info("image challenge: target=%r grid=%dx%d dynamic=%s",
@@ -136,13 +194,30 @@ async def solve_image_challenge(page, keypool, max_rounds: int = _MAX_DYNAMIC_RO
 
     rounds = max_rounds if meta["dynamic"] else 1
     clicked_any = False
+    second_pool = _second_opinion_pool(keypool, target)
+    second_opinions = 0
     for rnd in range(rounds):
         positives, unjudgeable = await _classify_grid(bf, keypool, target, n)
         if unjudgeable:
-            err = f"unsupported_target: {target}"
-            log.warning("cannot judge target %r with the available classifier — "
-                        "aborting image attempt without pressing verify", target)
-            return {"ok": False, "error": err}
+            log.warning("unsupported_target %r: no class mapping for the tile "
+                        "classifier and no Mistral pool — refusing without verify",
+                        target)
+            return {"ok": False, "error": f"unsupported_target: {target}"}
+        if (not positives and second_pool is not None
+                and second_opinions < _MAX_SECOND_OPINIONS):
+            second_opinions += 1
+            log.info("round %d/%d: first pass found 0/%d for %r — second opinion "
+                     "with Mistral", rnd + 1, rounds, n * n, target)
+            try:
+                positives, _ = await _classify_grid(
+                    bf, keypool, target, n, classifier=second_pool)
+            except Exception as e:
+                positives = []
+                log.warning("second opinion failed (%s) — keeping the ONNX verdict "
+                            "for %r", str(e).splitlines()[0], target)
+            log.info("round %d/%d: second opinion found %d/%d positive tile(s) "
+                     "for %r -> %s", rnd + 1, rounds, len(positives), n * n,
+                     target, positives)
         log.info("round %d/%d: %d/%d tiles match %r -> %s",
                  rnd + 1, rounds, len(positives), n * n, target, positives)
         if not positives:

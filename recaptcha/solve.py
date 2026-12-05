@@ -27,7 +27,7 @@ import cloakbrowser
 from common.browser import (browser_kwargs, click_in_frame, run_pre_actions,
                             run_post_fetch, route_glob)
 from .classifier import get_keypool as _get_keypool
-from .image_solve import solve_image_challenge
+from .image_solve import image_failure, solve_image_challenge
 
 log = logging.getLogger(__name__)
 
@@ -425,14 +425,15 @@ async def solve_recaptcha_invisible_realpage(
                         image_attempts += 1
                         log.info("invisible realpage: bframe image challenge detected "
                                  "(attempt %d/%d)", image_attempts, max_image_attempts)
+                        img = {}
                         try:
                             img = await solve_image_challenge(page, keypool)
-                            if img.get("error"):
-                                return {"error": img["error"],
-                                        "elapsed": round(time.monotonic() - t0, 1)}
                         except Exception as e:
                             log.warning("invisible image-solve: %s",
                                         str(e).splitlines()[0])
+                        failure = image_failure(img, round(time.monotonic() - t0, 1))
+                        if failure:
+                            return failure
                         # brief settle for token / next challenge after verify
                         await asyncio.sleep(2)
                         token = await _get_token(page)
@@ -588,9 +589,9 @@ async def solve_recaptcha_v2(sitekey: str, url: str,
                             img = await solve_image_challenge(page, keypool)
                         except Exception as e:
                             log.warning("image-solve: %s", str(e).splitlines()[0])
-                        if img.get("error"):
-                            return {"error": img["error"],
-                                    "elapsed": round(time.monotonic() - t0, 1)}
+                        failure = image_failure(img, round(time.monotonic() - t0, 1))
+                        if failure:
+                            return failure
                         token = await _get_token(page)
                         if token:
                             return {"token": token, "attempts": attempt,
@@ -680,13 +681,15 @@ async def solve_recaptcha_v2_realpage(url: str, sitekey: str = None,
                         image_attempts += 1
                         log.info("v2 realpage: bframe image challenge detected "
                                  "(attempt %d/%d)", image_attempts, max_image_attempts)
+                        img = {}
                         try:
                             img = await solve_image_challenge(page, keypool)
-                            if img.get("error"):
-                                image_error = img["error"]
                         except Exception as e:
                             log.warning("v2 realpage image-solve: %s",
                                         str(e).splitlines()[0])
+                        failure = image_failure(img, round(time.monotonic() - t0, 1))
+                        if failure:
+                            image_error = failure["error"]
                         await asyncio.sleep(2)
                         token = await _get_token(page)
                         if token:
