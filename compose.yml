@@ -15,9 +15,21 @@ services:
       TURNSTILE_OFFLOAD_TIMEOUT: "60"
     volumes:
       - ./server.py:/app/server.py:ro
-      - ./turnstile:/app/turnstile:ro
-      - ./clerk_protect:/app/clerk_protect:ro
+      - ./url_guard.py:/app/url_guard.py:ro
       - ./common:/app/common:ro
+      - ./turnstile:/app/turnstile:ro
+      - ./recaptcha:/app/recaptcha:ro
+      - ./hcaptcha:/app/hcaptcha:ro
+      - ./cloudflare:/app/cloudflare:ro
+      - ./awswaf:/app/awswaf:ro
+      - ./botguard:/app/botguard:ro
+      - ./datadome:/app/datadome:ro
+      - ./perimeterx:/app/perimeterx:ro
+      - ./akamai:/app/akamai:ro
+      - ./aliyun:/app/aliyun:ro
+      - ./arkose:/app/arkose:ro
+      - ./clerk_protect:/app/clerk_protect:ro
+      - ./ocr:/app/ocr:ro
       - /home/eljaladz/.cloakbrowser:/home/solver/.cloakbrowser:rw
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8877/health || exit 1"]
@@ -40,9 +52,21 @@ services:
       TURNSTILE_OFFLOAD_ENABLED: "0"
     volumes:
       - ./server.py:/app/server.py:ro
-      - ./turnstile:/app/turnstile:ro
-      - ./clerk_protect:/app/clerk_protect:ro
+      - ./url_guard.py:/app/url_guard.py:ro
       - ./common:/app/common:ro
+      - ./turnstile:/app/turnstile:ro
+      - ./recaptcha:/app/recaptcha:ro
+      - ./hcaptcha:/app/hcaptcha:ro
+      - ./cloudflare:/app/cloudflare:ro
+      - ./awswaf:/app/awswaf:ro
+      - ./botguard:/app/botguard:ro
+      - ./datadome:/app/datadome:ro
+      - ./perimeterx:/app/perimeterx:ro
+      - ./akamai:/app/akamai:ro
+      - ./aliyun:/app/aliyun:ro
+      - ./arkose:/app/arkose:ro
+      - ./clerk_protect:/app/clerk_protect:ro
+      - ./ocr:/app/ocr:ro
       - /home/eljaladz/.cloakbrowser:/home/solver/.cloakbrowser:rw
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8879/health || exit 1"]
