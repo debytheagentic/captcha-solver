@@ -142,6 +142,7 @@ All endpoints return:
   "method": "route|real-page",
   "elapsed": 22.8,
   "verify_success": true,
+  "token_source": "api:widget-id",
   "user_agent": "Mozilla/5.0 ... Chrome/146.0.0.0 Safari/537.36",
   "cf_clearance": "<cookie value>",
   "cookies": [ /* full jar — build a Cookie header */ ],
@@ -182,11 +183,28 @@ rather than after `timeout_s`.
 
 `real_page` is self-contained: it launches the resident CloakBrowser in-process via
 `cloakbrowser.launch_async` — the same runtime as every other solver, with no external
-CDP endpoint. A `sitekey` only triggers the synthetic widget when the
-page has none of its own — sites that render Turnstile themselves (e.g. Dahl) keep
-their native challenge. `pre_actions` selectors target their first *visible* match,
-so responsive pages with a hidden mobile and a visible desktop copy of the same
-control resolve to the desktop one.
+CDP endpoint. A `sitekey` only triggers the synthetic widget when the page has none of
+its own: the solver polls up to `TURNSTILE_MOUNT_POLL_S` seconds (default 12) for
+`.cf-turnstile`, `[name^=cf-][name$=-response]`, `#cf-chl-widget-*`, or
+`iframe[src*="challenges.cloudflare.com"]`, and injects only when that poll expires.
+Some pages mount Turnstile after an API round-trip — dash.cloudflare.com's
+`challenge_api` mounts it after `/api/v4/captcha/challenge` — so injecting at
+`domcontentloaded` installs a widget the page never accepts. Sites that render
+Turnstile themselves (e.g. Dahl) keep their native challenge. `pre_actions` selectors
+target their first *visible* match, so responsive pages with a hidden mobile and a
+visible desktop copy of the same control resolve to the desktop one.
+
+`token_source` names the vector that produced the token: `api:widget-id`,
+`api:container`, `api:default`, `window.turnstileToken`, `input:<name|id>`, or
+`data-response`. The harvest reads the JS API for every widget id present, response
+elements named/id'd `cf-(turnstile|challenge)-response` (or any `-response` under
+`#cf-chl-widget-*`), and `data-response` attributes — it returns the first non-empty
+value and never a placeholder (`"0"`, `"true"`) or anything over 4096 chars.
+
+A checkbox click is reported as `clicked=True` only when it **landed**: the iframe
+stays expanded and either the checkbox reports checked/`aria-checked` or a response
+element gained a value within 3s. A covered click point is retried at most twice, each
+retry reloading the page (bounded to 15s) and re-running the mount step.
 
 `realpage` with `post_fetch` also returns:
 
@@ -207,6 +225,7 @@ control resolve to the desktop one.
 | `PORT`               | `8877`  | HTTP server port                                |
 | `BROWSER_HEADLESS`   | `1`     | Global. `0` = headed (needs Xvfb). Service sets `0`. |
 | `TURNSTILE_GEOIP`    | —       | Set to `1` to spoof tz/locale/WebGL to match IP |
+| `TURNSTILE_MOUNT_POLL_S` | `12` | real_page: how long to wait for the page's own widget before injecting one |
 | `TURNSTILE_OFFLOAD_ENABLED` | — | Set to `1` to offload solves to a secondary pool when the local seat is busy |
 | `TURNSTILE_OFFLOAD_URL` | — | Pool endpoint, e.g. `http://127.0.0.1:8878/solve` (`{base}/health` is probed first) |
 | `TURNSTILE_OFFLOAD_TIMEOUT` | `60` | Offload POST deadline (s) |

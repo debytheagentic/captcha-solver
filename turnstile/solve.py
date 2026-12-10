@@ -7,6 +7,7 @@ origin/cookies and stays inside the token's 300s single-use window).
 import asyncio
 import json
 import logging
+import os
 import re
 import time
 from pathlib import Path
@@ -232,37 +233,164 @@ async def _inject_turnstile_widget(page, sitekey: str, action: str = None, cdata
     })
 
 
-# True when the page already renders its own Turnstile widget — injecting a second
-# one creates DOM conflicts and breaks the native challenge.
+# The page's own widget can arrive late: dash.cloudflare.com/sign-up renders nothing
+# on load, then its React app calls /api/v4/captcha/challenge and only then mounts
+# `#cf-chl-widget-*` (hidden response input named `cf-challenge-response`). Probing
+# once at domcontentloaded therefore sees an empty page and injects a synthetic
+# widget the challenge_api flow never accepts.
 _HAS_WIDGET_JS = """
 () => !!document.querySelector(
-  '.cf-turnstile, [name=cf-turnstile-response], iframe[src*="challenges.cloudflare.com"]')
+  '.cf-turnstile, [name^="cf-"][name$="-response"], [id^="cf-chl-widget-"], iframe[src*="challenges.cloudflare.com"]')
 """
 
+_DEFAULT_MOUNT_POLL_S = 12.0
 
-# Multi-vector token harvest: JS API → custom property → input → textarea.
+
+def _mount_poll_s() -> float:
+    """Bound for the native-widget mount poll; TURNSTILE_MOUNT_POLL_S overrides it."""
+    try:
+        return max(0.0, float(os.getenv("TURNSTILE_MOUNT_POLL_S", _DEFAULT_MOUNT_POLL_S)))
+    except ValueError:
+        return _DEFAULT_MOUNT_POLL_S
+
+
+# Token harvest across every vector a provider may use: the JS API (per widget id,
+# per container, default widget), a custom property, and any response element.
+# challenge_api writes `cf-challenge-response` — or the value lands inside the
+# `#cf-chl-widget-*` container / its `data-response` attribute.
 _GET_TOKEN_JS = """
 () => {
-  if (typeof turnstile !== 'undefined' && typeof turnstile.getResponse === 'function') {
-    let t = '';
-    if (window.__turnstileWidgetId !== undefined) {
-      try { t = turnstile.getResponse(window.__turnstileWidgetId); } catch (e) { t = ''; }
+  const PLACEHOLDERS = ['0', 'true', 'false', 'undefined', 'null'];
+  const MAX_LEN = 4096;
+  const ok = v => typeof v === 'string' && v.length > 0 && v.length <= MAX_LEN &&
+                  PLACEHOLDERS.indexOf(v) < 0;
+  const all = sel => {
+    try { return Array.prototype.slice.call(document.querySelectorAll(sel)); }
+    catch (e) { return []; }
+  };
+  const attr = (el, name) => {
+    try { return (el && el.getAttribute) ? (el.getAttribute(name) || '') : ''; }
+    catch (e) { return ''; }
+  };
+  let token = '';
+  let source = '';
+  const take = (v, src) => {
+    if (token || v === undefined || v === null) { return; }
+    const s = String(v);
+    if (ok(s)) { token = s; source = src; }
+  };
+
+  const api = (typeof turnstile !== 'undefined' && turnstile) ? turnstile : (window.turnstile || null);
+  const containers = all('[id^="cf-chl-widget-"], .cf-turnstile');
+  if (api && typeof api.getResponse === 'function') {
+    const wid = window.__turnstileWidgetId;
+    if (wid !== undefined && wid !== null) {
+      try { take(api.getResponse(wid), 'api:widget-id'); } catch (e) {}
     }
-    if (!t) {
-      try { t = turnstile.getResponse(); } catch (e) { t = ''; }
+    for (const c of containers) {
+      const m = /^cf-chl-widget-(.+)$/.exec(c.id || '');
+      if (m) { try { take(api.getResponse(m[1]), 'api:widget-id'); } catch (e) {} }
+      try { take(api.getResponse(c), 'api:container'); } catch (e) {}
     }
-    if (t) { return t; }
+    try { take(api.getResponse(), 'api:default'); } catch (e) {}
   }
-  if (window.turnstileToken) { return window.turnstileToken; }
-  for (const el of document.querySelectorAll('input[name="cf-turnstile-response"], [name="cf-turnstile-response"]')) {
-    if (el.value) { return el.value; }
+  if (!token && window.turnstileToken) { take(window.turnstileToken, 'window.turnstileToken'); }
+
+  for (const sel of [
+    'input[name="cf-turnstile-response"], [name="cf-turnstile-response"]',
+    'textarea[name="cf-turnstile-response"]',
+    '[name^="cf-"][name$="-response"], [id^="cf-"][id$="-response"]',
+    '[id^="cf-chl-widget-"] input, [id^="cf-chl-widget-"] textarea']) {
+    if (token) { break; }
+    for (const el of all(sel)) { take(el.value, 'input:' + (el.name || el.id || 'cf-response')); }
   }
-  for (const el of document.querySelectorAll('textarea[name="cf-turnstile-response"]')) {
-    if (el.value) { return el.value; }
+  if (!token) {
+    for (const el of all('[data-response]')) { take(attr(el, 'data-response'), 'data-response'); }
   }
-  return '';
+
+  window.__turnstileTokenSource = source;
+  return token;
 }
 """
+
+# The harvest JS returns only the token (callers/tests depend on the string); the
+# vector that produced it is stashed alongside and read once on success.
+_TOKEN_SOURCE_JS = "() => window.__turnstileTokenSource || ''"
+
+# Evidence that a dispatched click actually landed inside the cross-origin widget.
+_ENGAGED_JS = """
+() => {
+  const cb = document.querySelector('input[type=checkbox]');
+  if (cb && (cb.checked || cb.getAttribute('aria-checked') === 'true')) { return 'checkbox'; }
+  const on = document.querySelector('[aria-checked="true"], [data-state="checked"]');
+  return on ? 'aria-checked' : '';
+}
+"""
+
+# One-line no-token diagnosis: bounded element list, frame count, widget ids, checkbox state.
+_DIAG_JS = """
+() => {
+  const out = {cf: [], iframes: 0, widgets: [], checkbox: 'none'};
+  for (const el of document.querySelectorAll('[name^="cf-"], [id^="cf-chl-widget-"], [data-response]')) {
+    if (out.cf.length >= 12) { break; }
+    let v = '';
+    try {
+      v = (el.value !== undefined && el.value !== null) ? String(el.value)
+                                                       : (el.getAttribute('data-response') || '');
+    } catch (e) {}
+    out.cf.push({name: el.name || '', id: el.id || '', value_len: v.length});
+  }
+  out.iframes = document.querySelectorAll('iframe').length;
+  for (const el of document.querySelectorAll('[id^="cf-chl-widget-"]')) {
+    if (out.widgets.length < 8) { out.widgets.push(el.id); }
+  }
+  const cb = document.querySelector('input[type=checkbox]');
+  if (cb) {
+    out.checkbox = (cb.checked || cb.getAttribute('aria-checked') === 'true') ? 'checked' : 'unchecked';
+  }
+  return out;
+}
+"""
+
+_ENGAGE_S = 3.0      # how long a dispatched click gets to show engagement
+_MAX_MISSED = 2      # dispatched-but-unengaged clicks before giving up on the point
+_MAX_RELOAD_RETRIES = 2
+_RETRY_ENTRY_S = 10.0  # remaining budget required before starting a reload round
+
+
+def _click_attempts(left: float) -> int:
+    """Click attempts that fit in `left` seconds: a dispatch plus its 1s retry sleep
+    costs at most _ENGAGE_S + 1, so the click phase can never overrun the budget."""
+    return max(0, min(25, int(left / (_ENGAGE_S + 1.0))))
+
+
+async def _await_native_widget(page, poll_s: float) -> tuple[bool, float]:
+    """Poll for a widget the page mounts itself; (found, waited_s)."""
+    t0 = time.monotonic()
+    while True:
+        try:
+            if await page.evaluate(_HAS_WIDGET_JS):
+                return True, time.monotonic() - t0
+        except Exception as e:
+            log.debug("Widget mount probe failed (page navigating?): %s", e)
+        waited = time.monotonic() - t0
+        if waited >= poll_s:
+            return False, waited
+        await asyncio.sleep(min(0.5, poll_s - waited))
+
+
+async def _mount_widget(page, sitekey: str, action: str = None, cdata: str = None,
+                        poll_s: float = None) -> str:
+    """Reuse the page's own widget; inject a synthetic one only after the poll expires."""
+    found, waited = await _await_native_widget(
+        page, _mount_poll_s() if poll_s is None else poll_s)
+    if found:
+        log.info("Turnstile: native widget found after %.1fs", waited)
+        return f"native widget found after {waited:.1f}s"
+    log.info("Turnstile: no native widget in %.1fs, injecting", waited)
+    await _inject_turnstile_widget(page, sitekey, action=action, cdata=cdata)
+    await asyncio.sleep(3)
+    return "no native widget, injecting"
 
 
 async def _human_click_iframe(page, fr) -> bool:
@@ -286,6 +414,34 @@ async def _human_click_iframe(page, fr) -> bool:
     return True
 
 
+async def _click_landed(page, fr) -> str:
+    """Evidence that a dispatched click reached the widget, or '' if it did not.
+
+    A dispatched mouse event is not a landed click: an overlay (the peer saw
+    `Element is covered by <input#_r_m_-control>`) swallows it and the widget never
+    reacts. The iframe-expanded half of the contract is enforced pre-dispatch by
+    `_human_click_iframe`; re-measuring the box here would be worse than useless — a
+    widget that collapses right after a successful pass would be judged "not landed"
+    while its token is already sitting in the DOM, and the caller would reload over it.
+    So evidence alone decides: checkbox checked/aria-checked, or a token.
+    """
+    deadline = time.monotonic() + _ENGAGE_S
+    while True:
+        try:
+            if await page.evaluate(_GET_TOKEN_JS):
+                return "token"
+        except Exception:
+            pass
+        try:
+            if await fr.evaluate(_ENGAGED_JS):
+                return "checkbox"
+        except Exception:
+            pass
+        if time.monotonic() >= deadline:
+            return ""
+        await asyncio.sleep(0.25)
+
+
 async def _click_turnstile_checkbox(page, attempts: int = 25) -> bool:
     """Click the checkbox inside the cross-origin Cloudflare iframe.
 
@@ -294,12 +450,18 @@ async def _click_turnstile_checkbox(page, attempts: int = 25) -> bool:
     synthetic click into an unrendered 1x1 placeholder document triggers
     Cloudflare fraud code 600010 and permanently fails the challenge, so we
     never blind-click `body`.
+
+    True means the click LANDED (see `_click_landed`), not merely that a mouse
+    event was dispatched. A dispatched click with no engagement is a covered
+    point: after _MAX_MISSED of those we stop instead of re-clicking a dead spot.
     """
+    missed = 0
     for _ in range(attempts):
         for fr in page.frames:
-            if "challenges.cloudflare.com" in (fr.url or ""):
-                if await _human_click_iframe(page, fr):
-                    return True
+            if "challenges.cloudflare.com" not in (fr.url or ""):
+                continue
+            dispatched = await _human_click_iframe(page, fr)
+            if not dispatched:
                 try:
                     el = await fr.frame_element()
                     box = await el.bounding_box()
@@ -307,13 +469,38 @@ async def _click_turnstile_checkbox(page, attempts: int = 25) -> bool:
                         for sel in ("input[type=checkbox]", "label"):
                             try:
                                 await fr.click(sel, timeout=1000)
-                                return True
+                                dispatched = True
+                                break
                             except Exception:
                                 continue
                 except Exception:
                     pass
+            if not dispatched:
+                continue
+            landed = await _click_landed(page, fr)
+            if landed:
+                log.info("Turnstile click landed (%s)", landed)
+                return True
+            missed += 1
+            log.info("Turnstile click did not land (no engagement within %.1fs)", _ENGAGE_S)
+            if missed >= _MAX_MISSED:
+                return False
         await asyncio.sleep(1)
     return False
+
+
+async def _log_no_token(page, branch: str) -> None:
+    """One WARNING line with the state that explains a missing token."""
+    try:
+        diag = await page.evaluate(_DIAG_JS)
+    except Exception as e:
+        log.warning("Turnstile: no token; mount=%s diag unavailable (%s)", branch, e)
+        return
+    if not isinstance(diag, dict):
+        diag = {}
+    log.warning("Turnstile: no token; mount=%s cf=%s iframes=%s widgets=%s checkbox=%s",
+                branch, diag.get("cf"), diag.get("iframes"), diag.get("widgets"),
+                diag.get("checkbox"))
 
 
 async def _realpage_flow(page, *, url, sitekey, timeout_s, pre_actions, post_fetch,
@@ -334,23 +521,52 @@ async def _realpage_flow(page, *, url, sitekey, timeout_s, pre_actions, post_fet
             await run_pre_actions(page, pre_actions)
             await asyncio.sleep(2)
 
-        # Only inject a sitekey widget when the page has none of its own: a second,
-        # synthetic widget fights the native challenge (DOM conflicts; the page's
-        # own widget never renders).
-        if sitekey and not await page.evaluate(_HAS_WIDGET_JS):
-            await _inject_turnstile_widget(page, sitekey, action=action, cdata=cdata)
-            await asyncio.sleep(3)
+        # The server cancels the whole solve at t0 + timeout_s (408), so every phase has
+        # to end 1s earlier: a harvest cancelled mid-loop never reaches the no-token
+        # diagnostic, which is how the repro produced a 408 with zero diagnosis.
+        hard_deadline = t0 + timeout_s - 1.0
 
-        # Legacy path: 25 upfront click attempts (default — existing consumers rely on it).
+        branch = "no sitekey, no injection"
+        if sitekey:
+            poll_s = min(_mount_poll_s(),
+                         max(0.0, hard_deadline - time.monotonic() - 2.0))
+            branch = await _mount_widget(page, sitekey, action=action, cdata=cdata,
+                                         poll_s=poll_s)
+
+        # Legacy path: upfront click attempts (default — existing consumers rely on it).
         # Managed/interaction-only widgets (Dahl) render no checkbox at all, so `managed`
         # skips that block and instead polls token-first, clicking once the iframe expands.
+        # A click that did not land means a covered point: reload + re-mount + click again,
+        # at most _MAX_RELOAD_RETRIES times, before falling through to the harvest.
         if not managed:
-            clicked = await _click_turnstile_checkbox(page)
+            clicked = await _click_turnstile_checkbox(
+                page, attempts=_click_attempts(hard_deadline - time.monotonic()))
             log.info("Real-page checkbox clicked=%s", clicked)
+            retries = 0
+            while not clicked and retries < _MAX_RELOAD_RETRIES:
+                left = hard_deadline - time.monotonic()
+                if left < _RETRY_ENTRY_S:      # a round cannot finish inside the budget
+                    break
+                retries += 1
+                log.info("Turnstile click did not land; retry %d/%d after reload",
+                         retries, _MAX_RELOAD_RETRIES)
+                try:
+                    await page.reload(wait_until="domcontentloaded",
+                                      timeout=int(min(15.0, left - 6.0) * 1000))
+                except Exception as e:
+                    log.warning("Retry reload failed: %s", e)
+                if sitekey:
+                    branch = await _mount_widget(
+                        page, sitekey, action=action, cdata=cdata,
+                        poll_s=min(_mount_poll_s(),
+                                   max(0.0, hard_deadline - time.monotonic() - 6.0)))
+                clicked = await _click_turnstile_checkbox(
+                    page, attempts=_click_attempts(hard_deadline - time.monotonic()))
+                log.info("Retry checkbox clicked=%s", clicked)
 
         token = ""
         attempted_click = not managed
-        deadline = time.monotonic() + timeout_s
+        deadline = hard_deadline
         while time.monotonic() < deadline:
             try:
                 token = await page.evaluate(_GET_TOKEN_JS)
@@ -367,8 +583,20 @@ async def _realpage_flow(page, *, url, sitekey, timeout_s, pre_actions, post_fet
                     attempted_click = True
             await asyncio.sleep(1)
 
+        source = ""
+        if token:
+            try:
+                source = await page.evaluate(_TOKEN_SOURCE_JS)
+            except Exception:
+                source = ""
+            if not isinstance(source, str):
+                source = ""
+        else:
+            await _log_no_token(page, branch)
+
         fp = await _fingerprint(page)
         result = {"token": token,
+                  "token_source": source,
                   "verify_success": bool(token),
                   "method": "real-page",
                   "elapsed": round(time.monotonic() - t0, 1), **fp}
