@@ -140,8 +140,12 @@ class PostFetch(BaseModel):
                      examples=["https://target.com/api/verify"])
     method: Optional[str] = Field("POST", examples=["POST"])
     body: Optional[dict] = Field(
-        None, description="JSON body. Use the literal __TOKEN__ anywhere to inject the "
-        "solved token.", examples=[{"token": "__TOKEN__"}])
+        None, description="JSON body (POST only). Use the literal __TOKEN__ anywhere "
+        "to inject the solved token.", examples=[{"token": "__TOKEN__"}])
+    headers: Optional[dict] = Field(
+        None, description="Extra request headers, sent unchanged from the page's fetch. "
+        "Forbidden ones (Host, Cookie, …) are dropped by the browser. Values are "
+        "stringified.", examples=[{"x-cross-site-security": "dash"}])
 
 
 class SolveRequest(BaseModel):

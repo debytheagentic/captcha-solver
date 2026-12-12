@@ -12,15 +12,19 @@ import re
 
 log = logging.getLogger(__name__)
 
-# Parameterized fetch: caller values (url, method, body) arrive as evaluate() args,
-# NEVER interpolated into JS source — safe against quotes/injection.
+# Parameterized fetch: caller values (url, method, body, headers) arrive as
+# evaluate() args, NEVER interpolated into JS source — safe against quotes/injection.
+# GET/HEAD carry no body (fetch throws on one); Content-Type is only implied by a
+# JSON body, and caller headers win on a clash. Response headers come back lowercased.
 _FETCH_JS = (
-    "async ({u, m, b}) => { try {"
-    " const r = await fetch(u, {method: m,"
-    " headers: {'Content-Type': 'application/json'},"
-    " body: b, credentials: 'include'});"
-    " return {status: r.status, body: await r.text()};"
-    " } catch(e) { return {status: 0, body: String(e)}; } }"
+    "async ({u, m, b, h}) => { try {"
+    " const bodiless = ['GET', 'HEAD'].includes(m.toUpperCase());"
+    " const headers = bodiless ? {...h} : {'Content-Type': 'application/json', ...h};"
+    " const init = {method: m, headers, credentials: 'include'};"
+    " if (!bodiless) init.body = b;"
+    " const r = await fetch(u, init);"
+    " return {status: r.status, body: await r.text(), headers: Object.fromEntries(r.headers)};"
+    " } catch(e) { return {status: 0, body: String(e), headers: {}}; } }"
 )
 
 
@@ -258,28 +262,32 @@ def route_glob(url: str) -> str:
     return url                            # has a path → exact match already works
 
 
-async def fetch_from_page(page, url: str, method: str, body: str) -> dict:
-    """One parameterized fetch from the page's session. Returns {status, body}."""
-    return await page.evaluate(_FETCH_JS, {"u": url, "m": method.upper(), "b": body})
+async def fetch_from_page(page, url: str, method: str, body: str,
+                          headers: dict = None) -> dict:
+    """One parameterized fetch from the page's session. Returns {status, body, headers}."""
+    return await page.evaluate(_FETCH_JS, {"u": url, "m": method.upper(), "b": body,
+                                           "h": headers or {}})
 
 
 async def run_post_fetch(page, post_fetch: list, token: str) -> list:
     """Run post_fetch API calls from the SAME browser session (keeps cookies/origin).
 
-    Each entry: {"url": ..., "method": "POST", "body": {...}}. `__TOKEN__` in the
-    JSON body is replaced with the solved token. All values are passed as evaluate()
-    args (never interpolated into JS source).
+    Each entry: {"url": ..., "method": "POST", "body": {...}, "headers": {...}}.
+    `__TOKEN__` in the JSON body is replaced with the solved token. All values are
+    passed as evaluate() args (never interpolated into JS source). GET/HEAD send no
+    body. Each result carries {url, status, body, headers}.
     """
     results = []
     for pf in post_fetch:
         pf_url = pf["url"]
         pf_method = pf.get("method", "POST")
         body_str = json.dumps(pf.get("body", {})).replace("__TOKEN__", token)
+        headers = {str(k): str(v) for k, v in (pf.get("headers") or {}).items()}
         try:
-            fr = await fetch_from_page(page, pf_url, pf_method, body_str)
+            fr = await fetch_from_page(page, pf_url, pf_method, body_str, headers)
             log.info("post_fetch %s: %d", pf_url, fr["status"])
             results.append({"url": pf_url, **fr})
         except Exception as e:
             log.warning("post_fetch %s failed: %s", pf_url, e)
-            results.append({"url": pf_url, "status": 0, "body": str(e)})
+            results.append({"url": pf_url, "status": 0, "body": str(e), "headers": {}})
     return results
