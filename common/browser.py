@@ -11,7 +11,7 @@ import os
 import re
 import time
 from urllib.error import HTTPError
-from urllib.parse import quote
+from urllib.parse import parse_qsl, quote
 from urllib.request import Request, urlopen
 
 from url_guard import assert_public_url
@@ -487,6 +487,65 @@ def _capture_location(pf_url: str, cap: dict, response: dict, subs: dict) -> Non
              pf_url, value, source)
 
 
+# Document navigation for navigate:true entries: a temporary form is injected and
+# submitted (page.goto for GET). CORS never applies to a document navigation, so a
+# redirect chain that kills a cross-origin fetch (TypeError: Failed to fetch on the
+# first cross-origin hop) completes. All values arrive as evaluate() args, NEVER
+# interpolated into JS source — same discipline as _FETCH_JS.
+_NAV_JS = (
+    "({u, m, pairs}) => {"
+    " const f = document.createElement('form');"
+    " f.action = u; f.method = m; f.style.display = 'none';"
+    " for (const [n, v] of pairs) {"
+    "  const i = document.createElement('input');"
+    "  i.type = 'hidden'; i.name = n; i.value = v; f.appendChild(i);"
+    " }"
+    " document.body.appendChild(f); f.submit(); }"
+)
+
+
+async def navigate_from_page(page, url: str, method: str, fields: list,
+                             deadline=None) -> dict:
+    """Land on `url` with a real document navigation: a form submit for POST (the
+    injected form carries `fields` as hidden inputs), a plain page.goto for GET.
+    Bounded by the remaining solve deadline (via _wait_budget's default cap) and
+    wait_until="load" — never an unbounded wait.
+
+    The submit's evaluate often dies with "Execution context was destroyed": the
+    navigation it started tears the context down. That is success — only
+    expect_navigation's verdict counts, so only its timeout/failure propagates.
+
+    Returns {status, body, headers, final_url}: 200 with final_url = page.url and
+    body = the landed document's HTML (capped at _POLL_MAX_BYTES) once settled;
+    0 with the failure string and final_url = page.url at failure otherwise — a
+    navigation failure never raises, so capture_location still reads a
+    landed-but-never-idle callback URL. headers is always {} — a document
+    navigation exposes no response-header map.
+    """
+    budget = _wait_budget({}, deadline)   # no entry timeout knob: default + deadline
+    if budget <= 0:
+        return {"status": 0, "body": "no time left for navigation",
+                "headers": {}, "final_url": page.url}
+    try:
+        if method.upper() == "GET":
+            await page.goto(url, wait_until="load", timeout=int(budget * 1000))
+        else:
+            try:
+                async with page.expect_navigation(wait_until="load",
+                                                  timeout=int(budget * 1000)):
+                    await page.evaluate(_NAV_JS, {"u": url, "m": method.upper(),
+                                                  "pairs": fields})
+            except Exception as e:
+                if not any(m in str(e) for m in _CONTEXT_LOST):
+                    raise   # expect_navigation's verdict: timeout or failed nav
+        return {"status": 200, "body": (await page.content())[:_POLL_MAX_BYTES],
+                "headers": {}, "final_url": page.url}
+    except Exception as e:
+        return {"status": 0, "body": str(e) or type(e).__name__,
+                "headers": {}, "final_url": page.url}
+
+
+
 async def run_post_fetch(page, post_fetch: list, token: str, deadline=None) -> list:
     """Run post_fetch API calls from the SAME browser session (keeps cookies/origin).
 
@@ -506,6 +565,17 @@ async def run_post_fetch(page, post_fetch: list, token: str, deadline=None) -> l
     Optional capture_location: group 1 of this entry's Location response header —
     falling back to `final_url`, which under the default/follow mode is the landed
     redirect URL — is substituted for its placeholder in subsequent entries.
+    Optional navigate (default False): instead of fetch, the entry leaves the page by
+    a real document navigation — a temporary form submitted with this entry's
+    substituted body as hidden fields (a string body is parsed as form-urlencoded
+    pairs; each dict-body value is sent exactly as json.dumps would write it), or a
+    plain page.goto for GET. CORS never applies to a document navigation, so redirect
+    chains a cross-origin fetch dies on complete here. Result: status 200 with
+    final_url = page.url and body = the landed HTML (capped) once the navigation
+    settles, 0 with the failure string (final_url = page.url at failure) otherwise;
+    headers is always {} — a document navigation exposes no response-header map and
+    cannot carry caller headers (they are warned about and dropped).
+    capture_location reads final_url as usual.
     """
     results = []
     subs = {}
@@ -536,9 +606,25 @@ async def run_post_fetch(page, post_fetch: list, token: str, deadline=None) -> l
         body_str = _substitute(body_str, subs)
         headers = {str(k): _substitute(str(v), subs)
                    for k, v in (pf.get("headers") or {}).items()}
+        if pf.get("navigate"):
+            if headers:
+                log.warning("post_fetch %s: navigate entry ignores headers %s "
+                            "(a document navigation cannot carry them)",
+                            pf_url, ", ".join(sorted(headers)))
+            if pf_method.upper() == "GET":
+                fields = []                    # a document GET carries no fields
+            elif isinstance(pf_body, str):     # form-urlencoded is the wire format
+                fields = list(parse_qsl(body_str, keep_blank_values=True))
+            else:                              # each value as json.dumps writes it
+                fields = [(k, v if isinstance(v, str) else json.dumps(v))
+                          for k, v in json.loads(body_str).items()]
         try:
-            fr = await fetch_from_page(page, pf_url, pf_method, body_str, headers,
-                                       pf.get("redirect"))
+            if pf.get("navigate"):
+                fr = await navigate_from_page(page, pf_url, pf_method, fields,
+                                              deadline)
+            else:
+                fr = await fetch_from_page(page, pf_url, pf_method, body_str, headers,
+                                           pf.get("redirect"))
             log.info("post_fetch %s: %d", pf_url, fr["status"])
             results.append({"url": pf_url, **fr})
         except Exception as e:

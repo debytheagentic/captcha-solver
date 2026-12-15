@@ -607,6 +607,146 @@ def test_invalid_redirect_rejected_at_validation(value):
         PostFetch(url="https://t.example/api", redirect=value)
 
 
+# ── navigate entries ────────────────────────────────────────────────
+
+class _NavPage:
+    """Stub page for navigate entries: records the form/goto args, canned content,
+    controllable failure (eval_error from evaluate, nav_error from the awaited
+    navigation / goto)."""
+
+    def __init__(self, results=None, url="https://app.example/cb?code=abc123",
+                 eval_error=None, nav_error=None):
+        self.results = list(results or [])
+        self.calls = []
+        self.url = url
+        self._eval_error = eval_error
+        self._nav_error = nav_error
+        self._nav = None
+
+    async def evaluate(self, js, arg):
+        self.calls.append(arg)
+        if isinstance(self._eval_error, Exception):
+            raise self._eval_error
+        return self.results[0] if self.results else None
+
+    async def goto(self, url, wait_until=None, timeout=None):
+        self.calls.append({"goto": url, "wait_until": wait_until, "timeout": timeout})
+        if isinstance(self._nav_error, Exception):
+            raise self._nav_error
+
+    async def content(self):
+        return "<html>landed</html>"
+
+    def expect_navigation(self, wait_until=None, timeout=None):
+        self._nav = {"wait_until": wait_until, "timeout": timeout}
+        return self
+
+    async def __aenter__(self):
+        return None
+
+    async def __aexit__(self, *exc):
+        if isinstance(self._nav_error, Exception):
+            raise self._nav_error
+        return False
+
+
+def test_navigate_entry_forms_submission_and_capture_feeds_next():
+    page = _NavPage(results=[{"status": 200, "body": "ok", "headers": {}}])
+    out = asyncio.run(run_post_fetch(page, [
+        {"url": "https://auth.example/signin/create", "method": "POST",
+         "navigate": True, "body": {"token": "__TOKEN__", "n": 1, "ok": True},
+         "capture_location": {"regex": r"code=(\w+)", "placeholder": "__CBCODE__"}},
+        {"url": "https://auth.example/next", "method": "POST", "body": "code=__CBCODE__"},
+    ], "TOK"))
+    assert page.calls[0] == {"u": "https://auth.example/signin/create", "m": "POST",
+                             "pairs": [("token", "TOK"), ("n", "1"), ("ok", "true")]}
+    assert page._nav == {"wait_until": "load",
+                         "timeout": int(browser._POST_FETCH_WAIT_DEFAULT_S * 1000)}
+    assert out[0] == {"url": "https://auth.example/signin/create", "status": 200,
+                      "body": "<html>landed</html>", "headers": {},
+                      "final_url": "https://app.example/cb?code=abc123"}
+    assert page.calls[1] == {"u": "https://auth.example/next", "m": "POST",
+                             "b": "code=abc123", "h": {}}
+
+
+def test_navigate_timeout_fails_entry_and_later_entries_run():
+    page = _NavPage(results=[{"status": 200, "body": "ok", "headers": {}}],
+                    nav_error=TimeoutError("Timeout 5000ms exceeded"))
+    out = asyncio.run(run_post_fetch(page, [
+        {"url": "https://auth.example/signin/create", "method": "POST",
+         "navigate": True, "body": "a=1"},
+        {"url": "https://auth.example/next", "method": "POST", "body": "n=1"},
+    ], "TOK"))
+    assert out[0] == {"url": "https://auth.example/signin/create", "status": 0,
+                      "body": "Timeout 5000ms exceeded", "headers": {},
+                      "final_url": "https://app.example/cb?code=abc123"}
+    assert out[1]["status"] == 200
+    assert page.calls[1] == {"u": "https://auth.example/next", "m": "POST",
+                             "b": "n=1", "h": {}}
+
+
+def test_navigate_wait_for_substitutes_into_form_fields(monkeypatch):
+    _poll_stub(monkeypatch, [(200, "enter this code: 654321")])
+    page = _NavPage()
+    out = asyncio.run(run_post_fetch(page, [
+        {"url": "https://t.example/api", "method": "POST", "navigate": True,
+         "body": "code=__CODE__",
+         "wait_for": {"url": "https://inbox.example/api", "regex": r"code: (\d+)",
+                      "interval_s": 0.05}},
+    ], "TOK"))
+    assert page.calls[0] == {"u": "https://t.example/api", "m": "POST",
+                             "pairs": [("code", "654321")]}
+    assert out[0]["status"] == 200
+
+
+def test_non_navigate_entry_is_byte_identical_to_control():
+    arg, _ = _run({"method": "POST", "body": {"a": 1}})
+    arg_false, _ = _run({"method": "POST", "body": {"a": 1}, "navigate": False})
+    assert arg == arg_false == {"u": "https://t.example/api", "m": "POST",
+                                "b": '{"a": 1}', "h": {}}
+
+
+def test_navigate_get_is_plain_goto_without_fields():
+    page = _NavPage()
+    out = asyncio.run(run_post_fetch(page, [
+        {"url": "https://t.example/api?x=1", "method": "GET", "navigate": True,
+         "body": "a=1"},
+    ], "TOK"))
+    assert page.calls == [{"goto": "https://t.example/api?x=1", "wait_until": "load",
+                           "timeout": int(browser._POST_FETCH_WAIT_DEFAULT_S * 1000)}]
+    assert out[0] == {"url": "https://t.example/api?x=1", "status": 200,
+                      "body": "<html>landed</html>", "headers": {},
+                      "final_url": "https://app.example/cb?code=abc123"}
+
+
+def test_navigate_context_destroyed_by_own_submission_is_success():
+    page = _NavPage(eval_error=RuntimeError("Execution context was destroyed"))
+    out = asyncio.run(run_post_fetch(page, [
+        {"url": "https://auth.example/signin/create", "method": "POST",
+         "navigate": True, "body": "a=1"},
+    ], "TOK"))
+    assert out[0] == {"url": "https://auth.example/signin/create", "status": 200,
+                      "body": "<html>landed</html>", "headers": {},
+                      "final_url": "https://app.example/cb?code=abc123"}
+
+
+def test_navigate_drops_headers_with_warning(caplog):
+    page = _NavPage()
+    with caplog.at_level(logging.WARNING, logger="common.browser"):
+        out = asyncio.run(run_post_fetch(page, [
+            {"url": "https://t.example/api", "method": "POST", "navigate": True,
+             "body": "a=1", "headers": {"x-cross-site-security": "dash"}},
+        ], "TOK"))
+    assert out[0]["headers"] == {}
+    assert "x-cross-site-security" in caplog.text
+
+
+def test_postfetch_model_defaults_navigate_false():
+    assert PostFetch(url="https://t.example/api").navigate is False
+    assert PostFetch(url="https://t.example/api", navigate=True).navigate is True
+
+
+
 class _FlowPage:
     """Minimal page for _realpage_flow: the cookie jar only fills once a post_fetch fires."""
 

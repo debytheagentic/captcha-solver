@@ -213,6 +213,18 @@ class PostFetch(BaseModel):
         "\"manual\" stops the browser following the redirect, but Chromium returns an "
         "opaque-redirect response there (status 0, empty headers), so Location is not "
         "readable and capture_location cannot use it.")
+    navigate: Optional[bool] = Field(
+        False, description="Leave the page by a real document navigation (a temporary "
+        "form POST carrying the substituted body as hidden fields, a plain goto for "
+        "GET) instead of fetch — for redirect chains (e.g. OAuth create -> authorize "
+        "-> app callback) a cross-origin fetch cannot follow: it dies with TypeError: "
+        "Failed to fetch on the first cross-origin hop, while a document navigation is "
+        "never CORS-checked. Result: status 200 with final_url = page.url and body = "
+        "the landed document's HTML once the navigation settles (bounded by the solve "
+        "deadline); 0 with the failure string otherwise. headers is always {} — a "
+        "document navigation exposes no response-header map and cannot carry caller "
+        "headers (they are warned about and dropped). capture_location reads "
+        "final_url as usual, so a callback ?code= on the landed URL is captured.")
 
 
 class SolveRequest(BaseModel):
