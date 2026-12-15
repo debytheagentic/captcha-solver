@@ -122,6 +122,9 @@ def _validate_urls(req: "SolveRequest"):
         assert_public_url(pf.url, "post_fetch.url", _ALLOW_PRIVATE)
         if pf.wait_for:
             assert_public_url(pf.wait_for.url, "post_fetch.wait_for.url", _ALLOW_PRIVATE)
+            if pf.wait_for.follow:
+                assert_public_url(pf.wait_for.follow.url,
+                                  "post_fetch.wait_for.follow.url", _ALLOW_PRIVATE)
 
 
 class PreAction(BaseModel):
@@ -134,6 +137,22 @@ class PreAction(BaseModel):
     value: Optional[str] = Field(
         None, description="Value for fill/select/press, or seconds for wait")
     timeout: Optional[int] = Field(10000, description="Element wait timeout (ms)")
+
+
+class Follow(BaseModel):
+    """Second step of a two-step wait_for (list -> detail): the list body yields an id,
+    the detail URL built from it is fetched, and the OUTER regex/group is matched
+    against the DETAIL body (e.g. a nomail list payload carries only ids; the OTP code
+    lives only in the detail's textContent)."""
+    url: str = Field(..., description="Detail URL. `{id}` is replaced with the id found "
+                     "in the list body, URL-quoted as a single path segment, and the "
+                     "result is SSRF-guarded AFTER substitution so a hostile id cannot "
+                     "change the host.",
+                     examples=["https://inbox.example/api/inbox/{id}?address=a@b.c"])
+    id_regex: str = Field(..., description="Matched against each 2xx LIST body to extract "
+                          "the id; a list body without a match just means 'not yet'.",
+                          examples=[r'"id"\s*:\s*"([^"]+)"'])
+    id_group: Optional[int] = Field(1, description="Capturing group holding the id.")
 
 
 class WaitFor(BaseModel):
@@ -153,6 +172,11 @@ class WaitFor(BaseModel):
     timeout_s: Optional[float] = Field(
         120, description="Max seconds to wait. Capped at 300 and by the solve deadline.")
     interval_s: Optional[float] = Field(5, description="Seconds between polls.")
+    follow: Optional[Follow] = Field(
+        None, description="Two-step poll (list -> detail): when the list body yields an "
+        "id, the detail URL is fetched and THIS model's regex/group is applied to the "
+        "detail body instead. Same budget; a detail fetch that errors, is non-2xx, "
+        "fails the SSRF guard, or does not match is a poll error, never a match.")
 
 
 class LocationCapture(BaseModel):

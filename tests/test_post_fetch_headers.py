@@ -6,6 +6,7 @@ node against a mocked fetch, self-skipping when node is absent.
 """
 import asyncio
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -290,6 +291,155 @@ def test_wait_for_timeout_is_clamped_to_ceiling_and_deadline(monkeypatch):
     out = asyncio.run(run_post_fetch(page, [entry], "TOK"))
     assert len(polls) == 1
     assert out[0]["body"].startswith("wait_for timed out after 0.1s:")
+
+
+# ── two-step wait_for (follow: list -> detail) ──────────────────────
+
+def _route_stub(monkeypatch, routes):
+    """Script _poll_once per URL prefix; each route's list repeats its last item.
+    Longer prefixes first: the detail URL starts with the list URL's prefix."""
+    calls = []
+    idx = {}
+
+    def fake_poll(url, headers, timeout_s):
+        calls.append(url)
+        for prefix, items in routes.items():
+            if url.startswith(prefix):
+                i = idx.setdefault(prefix, 0)
+                idx[prefix] = i + 1
+                item = items[i] if i < len(items) else items[-1]
+                if isinstance(item, Exception):
+                    raise item
+                return item
+        raise AssertionError(f"unexpected poll url: {url}")
+
+    monkeypatch.setattr(browser, "_poll_once", fake_poll)
+    return calls
+
+
+def _follow_wait(**overrides):
+    wait = {"kind": "http_poll", "url": "https://inbox.example/api/inbox?address=a@b.c",
+            "regex": r"enter this code[^:]*:\s*(\d{6})", "group": 1,
+            "placeholder": "__CODE__", "timeout_s": 5, "interval_s": 0.05,
+            "follow": {"url": "https://inbox.example/api/inbox/{id}?address=a@b.c",
+                       "id_regex": r'"id"\s*:\s*"([^"]+)"', "id_group": 1}}
+    wait.update(overrides)
+    return wait
+
+
+def test_follow_two_step_substitutes_code_from_detail(monkeypatch):
+    monkeypatch.setattr(browser, "_ALLOW_PRIVATE", True, raising=False)
+    polls = _route_stub(monkeypatch, {
+        "https://inbox.example/api/inbox/": [
+            (200, '{"textContent": "enter this code: 246810"}')],
+        "https://inbox.example/api/inbox?": [(200, '[{"id": "abc/1"}]')],
+    })
+    page = _Page({"status": 200, "body": "ok", "headers": {}})
+    out = asyncio.run(run_post_fetch(page, [_wait_entry(wait_for=_follow_wait())], "TOK"))
+    assert polls == ["https://inbox.example/api/inbox?address=a@b.c",
+                     "https://inbox.example/api/inbox/abc%2F1?address=a@b.c"]
+    assert page.calls[0]["b"] == "code=246810"
+    assert out[0] == {"url": "https://t.example/api", "status": 200, "body": "ok",
+                      "headers": {}}
+
+
+def test_follow_absent_is_byte_identical_single_step(monkeypatch):
+    polls = _poll_stub(monkeypatch, [(200, "enter this code: 123456")])
+    page = _Page({"status": 200, "body": "ok", "headers": {}})
+    out = asyncio.run(run_post_fetch(page, [_wait_entry()], "TOK"))
+    assert page.calls == [{"u": "https://t.example/api", "m": "POST",
+                           "b": "code=123456", "h": {}}]
+    assert out == [{"url": "https://t.example/api", "status": 200, "body": "ok",
+                    "headers": {}}]
+    assert len(polls) == 1
+
+
+def test_follow_detail_failures_keep_polling(monkeypatch):
+    monkeypatch.setattr(browser, "_ALLOW_PRIVATE", True, raising=False)
+    polls = _route_stub(monkeypatch, {
+        "https://inbox.example/api/inbox/": [
+            ConnectionError("detail down"), (500, "boom"),
+            (200, '{"textContent": "enter this code: 135790"}')],
+        "https://inbox.example/api/inbox?": [(200, '{"id": "m1"}')],
+    })
+    page = _Page({"status": 200, "body": "ok", "headers": {}})
+    out = asyncio.run(run_post_fetch(page, [_wait_entry(wait_for=_follow_wait())], "TOK"))
+    assert len(polls) == 6                       # 3 list polls, 3 detail fetches
+    assert page.calls[0]["b"] == "code=135790"
+    assert out[0]["status"] == 200
+
+
+def test_follow_detail_errors_count_toward_timeout(monkeypatch):
+    monkeypatch.setattr(browser, "_ALLOW_PRIVATE", True, raising=False)
+    _route_stub(monkeypatch, {
+        "https://inbox.example/api/inbox/": [ValueError("detail exploded")],
+        "https://inbox.example/api/inbox?": [(200, '{"id": "m1"}')],
+    })
+    page = _Page({"status": 200, "body": "ok", "headers": {}})
+    entries = [_wait_entry(wait_for=_follow_wait(timeout_s=0.15)),
+               {"url": "https://t.example/next", "method": "POST", "body": "n=1"}]
+    out = asyncio.run(run_post_fetch(page, entries, "TOK"))
+    assert out[0]["status"] == 0
+    assert out[0]["body"].startswith("wait_for timed out after")
+    m = re.search(r"polls=(\d+), errors=(\d+)", out[0]["body"])
+    assert m and int(m.group(2)) >= 1            # detail failures counted, not matches
+    assert "last=follow: ValueError" in out[0]["body"]
+    assert page.calls == [{"u": "https://t.example/next", "m": "POST", "b": "n=1", "h": {}}]
+
+
+def test_follow_detail_shares_the_poll_budget(monkeypatch):
+    """The list fetch spends the whole budget -> no detail fetch past the deadline."""
+    monkeypatch.setattr(browser, "_ALLOW_PRIVATE", True, raising=False)
+    calls = []
+
+    def slow_list(url, headers, timeout_s):
+        calls.append(url)
+        time.sleep(0.1)
+        return 200, '{"id": "m1"}'
+
+    monkeypatch.setattr(browser, "_poll_once", slow_list)
+    page = _Page({"status": 200, "body": "ok", "headers": {}})
+    out = asyncio.run(run_post_fetch(
+        page, [_wait_entry(wait_for=_follow_wait(timeout_s=0.05, interval_s=5))], "TOK"))
+    assert calls == ["https://inbox.example/api/inbox?address=a@b.c"]
+    assert out[0] == {"url": "https://t.example/api", "status": 0,
+                      "body": "wait_for timed out after 0.1s: no match (polls=1, errors=0)",
+                      "headers": {}}
+
+
+def test_follow_list_without_id_times_out_and_later_entries_run(monkeypatch):
+    monkeypatch.setattr(browser, "_ALLOW_PRIVATE", True, raising=False)
+    polls = _route_stub(monkeypatch, {
+        "https://inbox.example/api/inbox?": [(200, '{"messages": []}')],
+    })
+    page = _Page({"status": 200, "body": "ok", "headers": {}})
+    entries = [_wait_entry(wait_for=_follow_wait(timeout_s=0.1, interval_s=5)),
+               {"url": "https://t.example/next", "method": "POST", "body": "id=__ID__"}]
+    out = asyncio.run(run_post_fetch(page, entries, "TOK"))
+    assert set(polls) == {"https://inbox.example/api/inbox?address=a@b.c"}
+    assert page.calls == [{"u": "https://t.example/next", "m": "POST",
+                           "b": "id=__ID__", "h": {}}]
+    assert out[0] == {"url": "https://t.example/api", "status": 0,
+                      "body": "wait_for timed out after 0.1s: no match "
+                              "(polls=1, errors=0)", "headers": {}}
+    assert out[1]["status"] == 200
+
+
+def test_follow_substituted_url_guard_rejects_private_host(monkeypatch):
+    monkeypatch.setattr(browser, "_ALLOW_PRIVATE", False, raising=False)
+    polls = _route_stub(monkeypatch, {
+        "https://inbox.example/api/inbox?": [(200, '{"id": "10.1.2.3"}')],
+    })
+    page = _Page({"status": 200, "body": "ok", "headers": {}})
+    entries = [_wait_entry(wait_for=_follow_wait(
+        timeout_s=0.1, interval_s=5,
+        follow={"url": "http://{id}/api/inbox",
+                "id_regex": r'"id"\s*:\s*"([^"]+)"', "id_group": 1}))]
+    out = asyncio.run(run_post_fetch(page, entries, "TOK"))
+    assert set(polls) == {"https://inbox.example/api/inbox?address=a@b.c"}
+    assert not any("10.1.2.3" in p for p in polls)   # escaped URL never requested
+    assert out[0]["status"] == 0
+    assert "polls=1, errors=1, last=follow rejected" in out[0]["body"]
 
 
 def test_entry_without_wait_for_is_byte_identical(monkeypatch):

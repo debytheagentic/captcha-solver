@@ -11,7 +11,10 @@ import os
 import re
 import time
 from urllib.error import HTTPError
+from urllib.parse import quote
 from urllib.request import Request, urlopen
+
+from url_guard import assert_public_url
 
 log = logging.getLogger(__name__)
 
@@ -21,6 +24,10 @@ _POST_FETCH_WAIT_CEILING_S = 300.0
 _POST_FETCH_WAIT_DEFAULT_S = 120.0
 _POST_FETCH_POLL_INTERVAL_S = 5.0
 _POLL_MAX_BYTES = 1 << 20
+
+# Follow URLs get the same SSRF guard after id substitution; mirrors server.py's dev
+# opt-in (tests toggle it on this module at call time).
+_ALLOW_PRIVATE = os.getenv("SOLVER_ALLOW_PRIVATE") == "1"
 
 # Parameterized fetch: caller values (url, method, body, headers) arrive as
 # evaluate() args, NEVER interpolated into JS source — safe against quotes/injection.
@@ -313,18 +320,45 @@ class _WaitFailed(RuntimeError):
     pass
 
 
+async def _poll_body(url: str, headers: dict, left: float) -> tuple:
+    """One poll GET. Returns (body, None) for a 2xx response, else (None, error label)."""
+    try:
+        status, body = await asyncio.to_thread(
+            _poll_once, url, headers, max(0.5, min(10.0, left)))
+    except Exception as e:
+        return None, f"{type(e).__name__}: {e}"
+    if 200 <= status < 300:
+        return body, None
+    return None, f"HTTP {status}"
+
+
 async def _await_value(wait: dict, deadline=None) -> str:
-    """Poll wait["url"] until wait["regex"] matches a 2xx body; return the captured group.
+    """Poll wait["url"] until the regex matches a 2xx body; return the captured group.
 
     Connection errors and non-2xx responses are not matches: they are counted and the
     poll continues. The wait is bounded by the entry timeout, the module ceiling, and
     the solve deadline.
+
+    Optional follow (two-step poll, list -> detail): the list body yields an id via
+    follow["id_regex"]/["id_group"]; `{id}` in follow["url"] is replaced with that id
+    URL-quoted as one path segment, fetched with the same headers, and the OUTER
+    regex/group is matched against the DETAIL body. A detail fetch that errors, is
+    non-2xx, fails the SSRF guard, or does not match is a poll error — the list keeps
+    being polled until the budget expires.
     """
     try:
         pattern = re.compile(wait["regex"])
         group = int(wait.get("group", 1))
     except (re.error, TypeError, ValueError) as e:
         raise _WaitFailed(f"wait_for_failed: bad regex/group: {e}") from e
+    follow = wait.get("follow")
+    if follow:
+        try:
+            id_pattern = re.compile(follow["id_regex"])
+            id_group = int(follow.get("id_group", 1))
+            follow_url = follow["url"]
+        except (re.error, TypeError, ValueError, KeyError) as e:
+            raise _WaitFailed(f"wait_for_failed: bad follow id_regex/id_group: {e}") from e
     url = wait.get("url") or ""
     if not url:
         raise _WaitFailed("wait_for_failed: no url")
@@ -342,24 +376,49 @@ async def _await_value(wait: dict, deadline=None) -> str:
         if left <= 0:
             break
         polls += 1
-        try:
-            status, body = await asyncio.to_thread(
-                _poll_once, url, headers, max(0.5, min(10.0, left)))
-        except Exception as e:
+        body, error = await _poll_body(url, headers, left)
+        if error:
             errors += 1
-            last_error = f"{type(e).__name__}: {e}"
+            last_error = error
+        elif follow:
+            m = id_pattern.search(body)
+            if m:
+                try:
+                    detail_url = follow_url.replace(
+                        "{id}", quote(m.group(id_group), safe=""))
+                except IndexError as e:
+                    raise _WaitFailed(
+                        f"wait_for_failed: follow id_regex has no group {id_group}") from e
+                try:
+                    await asyncio.to_thread(assert_public_url, detail_url,
+                                            "post_fetch.wait_for.follow.url", _ALLOW_PRIVATE)
+                except Exception as e:
+                    errors += 1
+                    last_error = f"follow rejected: {_first_line(e)}"
+                else:
+                    left = end - time.monotonic()
+                    if left <= 0:
+                        break          # list poll spent the budget: no detail fetch
+                    dbody, derror = await _poll_body(detail_url, headers, left)
+                    if derror:
+                        errors += 1
+                        last_error = f"follow: {derror}"
+                    else:
+                        dm = pattern.search(dbody)
+                        if dm:
+                            try:
+                                return dm.group(group)
+                            except IndexError as e:
+                                raise _WaitFailed(
+                                    f"wait_for_failed: regex has no group {group}") from e
         else:
-            if 200 <= status < 300:
-                m = pattern.search(body)
-                if m:
-                    try:
-                        return m.group(group)
-                    except IndexError as e:
-                        raise _WaitFailed(
-                            f"wait_for_failed: regex has no group {group}") from e
-            else:
-                errors += 1
-                last_error = f"HTTP {status}"
+            m = pattern.search(body)
+            if m:
+                try:
+                    return m.group(group)
+                except IndexError as e:
+                    raise _WaitFailed(
+                        f"wait_for_failed: regex has no group {group}") from e
         left = end - time.monotonic()
         if left <= 0:
             break
@@ -404,7 +463,9 @@ async def run_post_fetch(page, post_fetch: list, token: str, deadline=None) -> l
     server-side GET until wait_for["regex"] matches a 2xx body; the captured group
     replaces wait_for["placeholder"] in this entry's body and headers. A wait that
     times out (or outlives `deadline`) fails the entry without firing the fetch;
-    later entries still run.
+    later entries still run. With wait_for["follow"], the list body only yields an
+    id (follow["id_regex"]): `{id}` in follow["url"] is fetched URL-quoted and the
+    regex must match the DETAIL body; detail failures are poll errors, not matches.
     Optional capture_location: group 1 of this entry's Location response header is
     substituted for its placeholder in subsequent entries.
     """
