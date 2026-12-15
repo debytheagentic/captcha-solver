@@ -16,6 +16,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from common.browser import _FETCH_JS, run_post_fetch
+from server import PostFetch
 
 NODE = shutil.which("node")
 
@@ -71,6 +72,39 @@ def test_python_exception_keeps_uniform_keys():
                     "body": "evaluate exploded", "headers": {}}]
 
 
+def test_string_body_passes_through_verbatim():
+    raw = "return_to=/&route=email&email=a%40b.c&cf-turnstile-response=__TOKEN__"
+    arg, out = _run({"method": "POST", "body": raw})
+    assert arg["b"] == "return_to=/&route=email&email=a%40b.c&cf-turnstile-response=TOK"
+    assert out[0]["status"] == 200
+
+
+def test_dict_body_json_encodes_as_before():
+    arg, _ = _run({"method": "POST", "body": {"token": "__TOKEN__", "n": 1}})
+    assert arg["b"] == '{"token": "TOK", "n": 1}'
+
+
+def test_none_body_yields_empty_json_object_for_post():
+    arg, _ = _run({"method": "POST", "body": None})
+    assert arg["b"] == "{}"
+
+
+def test_absent_body_still_yields_empty_json_object_for_post():
+    arg, _ = _run({"method": "POST"})
+    assert arg["b"] == "{}"
+
+
+def test_string_body_on_get_passed_to_js_which_drops_it():
+    arg, _ = _run({"method": "GET", "body": "a=1&token=__TOKEN__"})
+    assert arg["b"] == "a=1&token=TOK"
+
+
+def test_postfetch_model_accepts_str_and_dict_body():
+    assert PostFetch(url="https://t.example/api", body="a=1&b=2").body == "a=1&b=2"
+    assert PostFetch(url="https://t.example/api", body={"a": 1}).body == {"a": 1}
+    assert PostFetch(url="https://t.example/api").body is None
+
+
 # ── In-page fetch shape (node) ──────────────────────────────────────
 
 def _node_probe(args: dict, *, throw: bool = False) -> dict:
@@ -91,6 +125,12 @@ globalThis.fetch = async (u, init) => {{ {handler} }};
     assert p.returncode == 0, p.stderr
     return json.loads(p.stdout)
 
+
+@pytest.mark.skipif(NODE is None, reason="node not available")
+def test_string_body_on_get_is_dropped():
+    probe = _node_probe({"u": "https://t.example/api", "m": "GET",
+                         "b": "a=1&b=2", "h": {}})
+    assert "body" not in probe["captured"][0]["init"]
 
 @pytest.mark.skipif(NODE is None, reason="node not available")
 def test_post_with_headers_caller_wins_on_clash():

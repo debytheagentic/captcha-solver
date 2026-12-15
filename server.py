@@ -7,7 +7,7 @@ import os
 import sys
 import time
 from collections import deque
-from typing import Any, Optional
+from typing import Any, Optional, Union
 
 from fastapi import Body, Depends, FastAPI, HTTPException, Query
 from fastapi.security import HTTPBearer
@@ -139,9 +139,11 @@ class PostFetch(BaseModel):
     url: str = Field(..., description="Endpoint to call (SSRF-guarded, same as top-level url)",
                      examples=["https://target.com/api/verify"])
     method: Optional[str] = Field("POST", examples=["POST"])
-    body: Optional[dict] = Field(
-        None, description="JSON body (POST only). Use the literal __TOKEN__ anywhere "
-        "to inject the solved token.", examples=[{"token": "__TOKEN__"}])
+    body: Optional[Union[dict, str]] = Field(
+        None, description="POST body. A dict is JSON-encoded; a str is sent "
+        "verbatim (use for form-urlencoded etc.). Use the literal __TOKEN__ "
+        "anywhere to inject the solved token — substitution happens in both forms.",
+        examples=[{"token": "__TOKEN__"}, "return_to=/&email=a@b.c&token=__TOKEN__"])
     headers: Optional[dict] = Field(
         None, description="Extra request headers, sent unchanged from the page's fetch. "
         "Forbidden ones (Host, Cookie, …) are dropped by the browser. Values are "

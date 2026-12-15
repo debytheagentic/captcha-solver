@@ -272,8 +272,9 @@ async def fetch_from_page(page, url: str, method: str, body: str,
 async def run_post_fetch(page, post_fetch: list, token: str) -> list:
     """Run post_fetch API calls from the SAME browser session (keeps cookies/origin).
 
-    Each entry: {"url": ..., "method": "POST", "body": {...}, "headers": {...}}.
-    `__TOKEN__` in the JSON body is replaced with the solved token. All values are
+    Each entry: {"url": ..., "method": "POST", "body": {...} | "...", "headers": {...}}.
+    A dict body is JSON-encoded; a string body is sent verbatim (form-urlencoded etc.).
+    `__TOKEN__` is replaced with the solved token in both. All values are
     passed as evaluate() args (never interpolated into JS source). GET/HEAD send no
     body. Each result carries {url, status, body, headers}.
     """
@@ -281,7 +282,11 @@ async def run_post_fetch(page, post_fetch: list, token: str) -> list:
     for pf in post_fetch:
         pf_url = pf["url"]
         pf_method = pf.get("method", "POST")
-        body_str = json.dumps(pf.get("body", {})).replace("__TOKEN__", token)
+        pf_body = pf.get("body")
+        if pf_body is None:
+            pf_body = {}
+        body_str = (pf_body if isinstance(pf_body, str)
+                    else json.dumps(pf_body)).replace("__TOKEN__", token)
         headers = {str(k): str(v) for k, v in (pf.get("headers") or {}).items()}
         try:
             fr = await fetch_from_page(page, pf_url, pf_method, body_str, headers)
