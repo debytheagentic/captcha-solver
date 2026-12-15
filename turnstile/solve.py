@@ -636,7 +636,8 @@ async def _realpage_flow(page, *, url, sitekey, timeout_s, pre_actions, post_fet
         # chain so cookies it sets are part of the returned jar.
         if post_fetch and token:
             result["post_fetch"] = await run_post_fetch(page, post_fetch, token,
-                                                        deadline=hard_deadline)
+                                                        deadline=hard_deadline,
+                                                        return_to=landed_url)
 
         result.update(await _fingerprint(page))
         return result
@@ -666,6 +667,8 @@ async def solve_turnstile_realpage(url: str, sitekey: str = None,
        {"url": "https://app.kilo.ai/api/auth/magic-link", "method": "POST", "body": {"email": "user@example.com", "callbackUrl": "/"}}]
 
     Use __TOKEN__ placeholder in body to inject the solved Turnstile token.
+    Use __RETURN_TO__ to send the landed authorize page's URL-quoted `path?query`
+    (any other landing leaves the literal, with one warning) — e.g. as an OAuth return_to.
 
     managed — False (default) keeps the legacy upfront `_click_turnstile_checkbox` (25
     attempts). True is for managed / interaction-only challenges that never render a

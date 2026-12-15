@@ -11,7 +11,7 @@ import os
 import re
 import time
 from urllib.error import HTTPError
-from urllib.parse import parse_qsl, quote
+from urllib.parse import parse_qsl, quote, urlsplit
 from urllib.request import Request, urlopen
 
 from url_guard import assert_public_url
@@ -321,6 +321,25 @@ def _substitute(text: str, subs: dict) -> str:
     return text
 
 
+# The one quoted placeholder: it carries a path and query, so a raw "&"/"=" would split
+# a form-urlencoded body into extra fields. "Authorize page" = path contains "/authorize"
+# (OAuth style .../authorize?client_id=...&state=...).
+_RETURN_TO = "__RETURN_TO__"
+_RETURN_TO_PATH_MARK = "/authorize"
+
+
+def _return_to_value(landed_url: str) -> str:
+    """URL-quoted `path[?query]` of `landed_url` when it is an authorize page, else "".
+
+    A query-less authorize URL yields the bare path. Quoted with safe="" — the only
+    placeholder here that is quoted (see run_post_fetch).
+    """
+    parts = urlsplit(landed_url or "")
+    if _RETURN_TO_PATH_MARK not in parts.path:
+        return ""
+    return quote(parts.path + (f"?{parts.query}" if parts.query else ""), safe="")
+
+
 def _poll_once(url: str, headers: dict, timeout_s: float) -> tuple:
     """One plain server-side HTTP GET (not the browser). Returns (status, body).
 
@@ -555,7 +574,8 @@ async def navigate_from_page(page, url: str, method: str, fields: list,
 
 
 
-async def run_post_fetch(page, post_fetch: list, token: str, deadline=None) -> list:
+async def run_post_fetch(page, post_fetch: list, token: str, deadline=None,
+                         return_to: str = None) -> list:
     """Run post_fetch API calls from the SAME browser session (keeps cookies/origin).
 
     Each entry: {"url": ..., "method": "POST", "body": {...} | "...", "headers": {...}}.
@@ -563,6 +583,14 @@ async def run_post_fetch(page, post_fetch: list, token: str, deadline=None) -> l
     `__TOKEN__` is replaced with the solved token in the body. All values are
     passed as evaluate() args (never interpolated into JS source). GET/HEAD send no
     body. Each result carries {url, status, body, headers, final_url}.
+
+    `return_to` is the solver's landed URL. It seeds `__RETURN_TO__` once, before the
+    first entry: an authorize page (path contains "/authorize") becomes its URL-quoted
+    `path[?query]` — quoted with safe="" because this is the one placeholder carrying
+    `&`/`=` by construction, which would split a form-urlencoded body into extra
+    fields. No authorize page (or no landed URL) leaves the literal in place, with one
+    WARNING when an entry actually references it. A capture_location/wait_for naming
+    `__RETURN_TO__` later in the chain wins: it is written after the seed.
 
     Optional wait_for: before the entry fires, poll wait_for["url"] with a plain
     server-side GET until wait_for["regex"] matches a 2xx body; the captured group
@@ -588,6 +616,10 @@ async def run_post_fetch(page, post_fetch: list, token: str, deadline=None) -> l
     """
     results = []
     subs = {}
+    # Seeded once, before the loop; a later capture into the same placeholder overrides it.
+    if return_to and (value := _return_to_value(return_to)):
+        subs[_RETURN_TO] = value
+    warned_return_to = False
     for pf in post_fetch:
         pf_url = pf["url"]
         wait = pf.get("wait_for")
@@ -615,6 +647,12 @@ async def run_post_fetch(page, post_fetch: list, token: str, deadline=None) -> l
         body_str = _substitute(body_str, subs)
         headers = {str(k): _substitute(str(v), subs)
                    for k, v in (pf.get("headers") or {}).items()}
+        if not warned_return_to and any(_RETURN_TO in s
+                                        for s in (body_str, *headers.values())):
+            warned_return_to = True
+            log.warning("post_fetch %s: %s left unsubstituted: %s", pf_url, _RETURN_TO,
+                        f"landed URL {return_to!r} is not an authorize page"
+                        if return_to else "no landed URL")
         if pf.get("navigate"):
             if headers:
                 log.warning("post_fetch %s: navigate entry ignores headers %s "

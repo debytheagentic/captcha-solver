@@ -514,6 +514,82 @@ def test_location_capture_without_location_leaves_placeholder(caplog):
     assert "no Location header or final_url" in caplog.text
 
 
+# ── __RETURN_TO__ from the landed authorize URL ─────────────────────
+
+_KILO_LANDED = ("https://app.kilo.ai/authorize?client_id=abc&redirect_uri="
+                "https%3A%2F%2Fapp.kilo.ai%2Fcb&state=s1")
+
+
+def _run_with(entries, return_to, result=None):
+    """run_post_fetch with a landed URL; returns (evaluate args, results)."""
+    page = _ChainPage([result or {"status": 200, "body": "ok", "headers": {}}])
+    out = asyncio.run(run_post_fetch(page, entries, "TOK", return_to=return_to))
+    return page.calls, out
+
+
+def test_return_to_substitutes_quoted_path_and_query():
+    calls, out = _run_with(
+        [{"url": "https://app.kilo.ai/api/auth/email/start", "method": "POST",
+          "body": "email=a%40b.c&return_to=__RETURN_TO__"}], _KILO_LANDED)
+    assert calls[0]["b"] == (
+        "email=a%40b.c&return_to=%2Fauthorize%3Fclient_id%3Dabc%26redirect_uri"
+        "%3Dhttps%253A%252F%252Fapp.kilo.ai%252Fcb%26state%3Ds1")
+    assert out[0]["status"] == 200
+
+
+def test_return_to_left_literal_with_warning_on_ordinary_landing(caplog):
+    landing = "https://app.kilo.ai/login?next=/dashboard"
+    calls, out = _run_with(
+        [{"url": "https://t.example/api", "method": "POST",
+          "body": "return_to=__RETURN_TO__"}], landing)
+    assert calls[0]["b"] == "return_to=__RETURN_TO__"
+    assert out[0]["status"] == 200
+    assert "is not an authorize page" in caplog.text
+    assert landing in caplog.text
+
+
+def test_return_to_is_bare_path_when_landing_has_no_query():
+    calls, _ = _run_with(
+        [{"url": "https://t.example/api", "method": "POST",
+          "body": "return_to=__RETURN_TO__"}], "https://app.kilo.ai/authorize")
+    assert calls[0]["b"] == "return_to=%2Fauthorize"
+
+
+def test_return_to_empty_landing_leaves_literal(caplog):
+    calls, out = _run_with(
+        [{"url": "https://t.example/api", "method": "POST",
+          "body": "return_to=__RETURN_TO__"}], "")
+    assert calls[0]["b"] == "return_to=__RETURN_TO__"
+    assert out[0]["status"] == 200
+    assert "no landed URL" in caplog.text
+
+
+def test_later_capture_location_overrides_seeded_return_to():
+    page = _ChainPage([
+        {"status": 200, "body": "ok",
+         "headers": {"location": "https://app.kilo.ai/authorize?client_id=captured"}},
+        {"status": 200, "body": "ok", "headers": {}},
+    ])
+    asyncio.run(run_post_fetch(
+        page,
+        [{"url": "https://app.kilo.ai/api/a", "method": "POST", "body": "n=1",
+          "capture_location": {"regex": r"client_id=(\w+)",
+                               "placeholder": "__RETURN_TO__"}},
+         {"url": "https://app.kilo.ai/api/b", "method": "POST",
+          "body": "return_to=__RETURN_TO__"}],
+        "TOK", return_to=_KILO_LANDED))
+    assert page.calls[0]["b"] == "n=1"
+    assert page.calls[1]["b"] == "return_to=captured"   # capture wins over the seed
+
+
+def test_entry_without_placeholder_is_byte_identical_with_return_to():
+    entry = {"url": "https://t.example/api", "method": "POST", "body": {"a": 1},
+             "headers": {"x-a": "b"}}
+    control, _ = _run_with([entry], "")
+    landed, _ = _run_with([entry], _KILO_LANDED)
+    assert landed == control
+
+
 # ── redirect mode ───────────────────────────────────────────────────
 
 def test_location_capture_falls_back_to_final_url():
@@ -752,6 +828,7 @@ class _FlowPage:
 
     def __init__(self):
         self.jar = []
+        self.fetches = []
 
     async def goto(self, *a, **kw):
         pass
@@ -767,6 +844,7 @@ class _FlowPage:
         if js == "() => navigator.userAgent":
             return "Chrome/146.0.0.0"
         if js is _FETCH_JS:
+            self.fetches.append(arg)
             self.jar = [{"name": "sid", "value": "SESSION"}]
             return {"status": 200, "body": "ok", "headers": {}}
         raise AssertionError(f"unexpected js: {js!r}")
@@ -789,3 +867,18 @@ def test_realpage_flow_fingerprints_after_post_fetch():
     assert result["token"] == "FLOWTOKEN"
     assert result["post_fetch"][0]["status"] == 200
     assert result["cookies"] == [{"name": "sid", "value": "SESSION"}]
+
+
+def test_realpage_flow_seeds_return_to_from_the_landed_url():
+    page = _FlowPage()
+    page.url = _KILO_LANDED
+    result = asyncio.run(_realpage_flow(
+        page, url="https://app.kilo.ai/", sitekey=None, timeout_s=30,
+        pre_actions=None,
+        post_fetch=[{"url": "https://app.kilo.ai/api/auth/email/start",
+                     "body": "return_to=__RETURN_TO__"}],
+        action=None, cdata=None, managed=True, t0=time.monotonic()))
+    assert result["post_fetch"][0]["status"] == 200
+    assert page.fetches[0]["b"] == (
+        "return_to=%2Fauthorize%3Fclient_id%3Dabc%26redirect_uri"
+        "%3Dhttps%253A%252F%252Fapp.kilo.ai%252Fcb%26state%3Ds1")
