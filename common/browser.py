@@ -207,8 +207,11 @@ async def _locator_once(page, atype: str, selector: str, value: str, timeout: in
 async def run_pre_actions(page, actions: list):
     """Execute a list of pre-actions before solving.
 
-    Each action: {"type": "click|fill|select|press|wait", "selector": "...",
+    Each action: {"type": "click|fill|select|press|navigate|wait", "selector": "...",
                   "value": "...", "timeout": N}
+    A navigate action is a real document navigation to `value` (page.goto, bounded by
+    the action timeout) — the caller drives the entry page itself before the widget
+    mounts. It clicks nothing and fills nothing, and the URL is a value, never JS.
     Each selector resolves to its first *visible* match: a page carrying both a hidden
     mobile and a visible desktop copy of the same control is neither a Playwright
     strict-mode error nor a click that waits forever on the hidden copy.
@@ -243,6 +246,12 @@ async def run_pre_actions(page, actions: list):
                         f"pre_action_failed: {atype} {selector}: {_first_line(e2)}") from e2
         elif atype == "press":
             await page.keyboard.press(value)
+        elif atype == "navigate":
+            try:
+                await page.goto(value, wait_until="domcontentloaded", timeout=timeout)
+            except Exception as e:
+                raise ValueError(
+                    f"pre_action_failed: navigate {value}: {_first_line(e)}") from e
         elif atype == "wait":
             await asyncio.sleep(float(value or 1))
         else:

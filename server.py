@@ -125,17 +125,23 @@ def _validate_urls(req: "SolveRequest"):
             if pf.wait_for.follow:
                 assert_public_url(pf.wait_for.follow.url,
                                   "post_fetch.wait_for.follow.url", _ALLOW_PRIVATE)
+    # navigate is the only pre-action that leaves the guarded page: a real goto from
+    # the solver's browser would otherwise reach any host the caller names.
+    for pa in (req.pre_actions or []):
+        if pa.type == "navigate":
+            assert_public_url(pa.value, "pre_actions.navigate.value", _ALLOW_PRIVATE)
 
 
 class PreAction(BaseModel):
     """One UI step to run before the captcha appears (real_page mode)."""
-    type: str = Field(..., description="click | fill | select | press | wait",
+    type: str = Field(..., description="click | fill | select | press | navigate | wait",
                       examples=["click"])
     selector: Optional[str] = Field(
         None, description="Target selector. Formats: CSS (default), XPath (//…), "
         "text=…, regex=…, role=name[name='…']", examples=["text=Continue with Email"])
     value: Optional[str] = Field(
-        None, description="Value for fill/select/press, or seconds for wait")
+        None, description="Value for fill/select/press, seconds for wait, or the URL "
+        "for navigate (a real document navigation bounded by `timeout`)")
     timeout: Optional[int] = Field(10000, description="Element wait timeout (ms)")
 
 
@@ -391,6 +397,13 @@ class SolveResponse(BaseModel):
     method: Optional[str] = Field(None, description="Which path solved it (route | execute | real-page | image | …).")
     elapsed: Optional[float] = Field(None, description="Solve time (seconds).")
     error: Optional[str] = Field(None, description="Set when the solve failed but returned 200.")
+    landed_url: Optional[str] = Field(None, description="turnstile real-page: the URL the "
+        "browser actually landed on, captured after the initial navigation and again after "
+        "pre_actions (the last capture wins) — i.e. the redirect target such as an OAuth "
+        "authorize URL. Also set on nav_failed (\"\" if the page never loaded).")
+    landed_title: Optional[str] = Field(None, description="turnstile real-page: "
+        "document.title at those same points, first 200 chars — a cheap \"is this the "
+        "authorize page?\" signal that needs no DOM probe.")
     # Per-type success/detail discriminators (present only for their type):
     verify_success: Optional[bool] = Field(None, description="realpage variants: token harvested + verified.")
     success: Optional[bool] = Field(None, description="Page-level (cloudflare/awswaf): cookie obtained.")

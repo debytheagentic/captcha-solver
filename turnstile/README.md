@@ -86,9 +86,9 @@ Steps executed **before** the Turnstile widget appears. Each action has:
 
 | Field      | Required | Description                                                   |
 | ---------- | -------- | ------------------------------------------------------------- |
-| `type`     | Yes      | `click`, `fill`, `wait`, `select`, `press`                    |
-| `selector` | Depends  | Element selector (not needed for `wait`, `press`)             |
-| `value`    | Depends  | Text to fill, option to select, key to press, seconds to wait |
+| `type`     | Yes      | `click`, `fill`, `wait`, `select`, `press`, `navigate`        |
+| `selector` | Depends  | Element selector (not needed for `wait`, `press`, `navigate`) |
+| `value`    | Depends  | Text to fill, option to select, key to press, seconds to wait, URL to navigate to |
 | `timeout`  | No       | Element wait timeout in ms (default: 10000)                   |
 
 
@@ -114,6 +114,7 @@ Steps executed **before** the Turnstile widget appears. Each action has:
 | `select` | Required | Option value              | Select dropdown option |
 | `wait`   | —        | Seconds (e.g. `"2"`)      | Wait for N seconds     |
 | `press`  | —        | Key name (e.g. `"Enter"`) | Press a keyboard key   |
+| `navigate` | —        | URL to open              | Real document navigation (page.goto), bounded by `timeout`; use it to drive the entry page itself before the widget mounts |
 
 
 ## Post-Fetch
@@ -141,6 +142,8 @@ All endpoints return:
   "expires_in": 300,
   "method": "route|real-page",
   "elapsed": 22.8,
+  "landed_url": "https://app.example.com/api/auth/authorize?state=srv",
+  "landed_title": "Sign in",
   "verify_success": true,
   "token_source": "api:widget-id",
   "user_agent": "Mozilla/5.0 ... Chrome/146.0.0.0 Safari/537.36",
@@ -149,6 +152,11 @@ All endpoints return:
   "browser": { "major": 146 }
 }
 ```
+
+`landed_url`/`landed_title` (real-page only): where the browser actually is — captured
+after the entry navigation and again after pre_actions (the last capture wins), so the
+redirect target such as a server-issued OAuth authorize URL is what you read back. Also
+set on a failed navigation (`""` when the page never loaded).
 
 Every turnstile answer carries the **replay fingerprint**: `user_agent`, `cf_clearance`
 (the raw cookie value; `null` when the origin set none), `cookies` (the full jar) and

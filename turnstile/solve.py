@@ -503,6 +503,27 @@ async def _log_no_token(page, branch: str) -> None:
                 diag.get("checkbox"))
 
 
+_LANDED_TITLE_MAX = 200
+_LANDED_TITLE_TIMEOUT_S = 2.0
+
+
+async def _landed(page) -> tuple:
+    """(url, title) where the browser actually is right now; bounded, never fatal.
+
+    A caller asserting "am I on the authorize page?" needs something cheaper than a DOM
+    probe, and document.title is the cheapest honest signal — so it travels with the URL.
+    """
+    try:
+        url = page.url or ""
+    except Exception:
+        url = ""
+    try:
+        title = await asyncio.wait_for(page.title(), timeout=_LANDED_TITLE_TIMEOUT_S)
+    except Exception:
+        title = ""
+    return url, (title or "")[:_LANDED_TITLE_MAX]
+
+
 async def _realpage_flow(page, *, url, sitekey, timeout_s, pre_actions, post_fetch,
                          action, cdata, managed=False, t0) -> dict:
     """Nav → pre_actions → widget → checkbox → harvest → fingerprint on a caller-owned page."""
@@ -512,14 +533,22 @@ async def _realpage_flow(page, *, url, sitekey, timeout_s, pre_actions, post_fet
         except Exception as e:
             # A failed goto leaves a blank document: no widget, no token. Harvesting
             # anyway burns the full timeout_s on a dead page while holding the single
-            # seat, so fail fast and release the lock immediately.
+            # seat, so fail fast and release the lock immediately. The landing is still
+            # reported: an interstitial or a half-redirected URL is diagnostic.
             log.warning("Real-page nav failed: %s", e)
+            landed_url, landed_title = await _landed(page)
             return {"token": "", "verify_success": False, "error": f"nav_failed: {e}",
+                    "landed_url": landed_url, "landed_title": landed_title,
                     "method": "real-page", "elapsed": round(time.monotonic() - t0, 1)}
+
+        # The navigation target may have redirected (OAuth authorize, app callback):
+        # capture where the browser actually is before pre_actions can move it again.
+        landed_url, landed_title = await _landed(page)
 
         if pre_actions:
             await run_pre_actions(page, pre_actions)
             await asyncio.sleep(2)
+            landed_url, landed_title = await _landed(page)
 
         # The server cancels the whole solve at t0 + timeout_s (408), so every phase has
         # to end 1s earlier: a harvest cancelled mid-loop never reaches the no-token
@@ -597,6 +626,8 @@ async def _realpage_flow(page, *, url, sitekey, timeout_s, pre_actions, post_fet
         result = {"token": token,
                   "token_source": source,
                   "verify_success": bool(token),
+                  "landed_url": landed_url,
+                  "landed_title": landed_title,
                   "method": "real-page",
                   "elapsed": round(time.monotonic() - t0, 1)}
 

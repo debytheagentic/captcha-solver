@@ -183,6 +183,7 @@ def test_realpage_nav_failure_fails_fast_without_harvesting(monkeypatch, exc):
     assert calls["closed"] == 1, "browser page leaked"
     assert r == {"token": "", "verify_success": False,
                  "error": f"nav_failed: {exc}",
+                 "landed_url": "", "landed_title": "",
                  "method": "real-page", "elapsed": r["elapsed"]}
     assert r["elapsed"] < 5
 
@@ -451,3 +452,143 @@ def test_realpage_managed_true_retries_click_until_the_iframe_expands(monkeypatc
 
     assert calls["click"] == 2, f"expected a retry after the failed click, got {calls['click']}"
     assert r["token"] == "" and r["verify_success"] is False
+
+
+# ── Real-page: landed URL/title + navigate pre-action ────────────────────────
+
+def _landed_fakes(monkeypatch, *, redirect_to=None, title="Sign in", token="0.tok",
+                  goto_error=None, error_url="chrome-error://chromewebdata/"):
+    """Fake resident CloakBrowser whose page has a URL/title; returns the call log."""
+    calls = {"events": [], "closed": 0}
+
+    class _Page:
+        def __init__(self):
+            self.context = self        # page.context.cookies() -> the jar
+            self.url = "about:blank"
+            self._title = title
+
+        async def goto(self, url, **k):
+            calls["events"].append(("goto", url))
+            if goto_error:
+                self.url = error_url
+                raise goto_error
+            self.url = redirect_to or url
+            if redirect_to:
+                self._title = "Authorize"
+
+        async def title(self):
+            return self._title
+
+        async def wait_for_load_state(self, *a, **k):
+            return None
+
+        async def evaluate(self, js, *a):
+            if js is _HAS_WIDGET_JS:
+                calls["events"].append(("widget", None))
+                return True
+            if js is _GET_TOKEN_JS:
+                return token
+            return _UA_146 if "navigator.userAgent" in js else ""
+
+        async def cookies(self):
+            return [_CF_COOKIE]
+
+        async def locator(self, *a, **k):
+            raise AssertionError("a navigate pre-action must not resolve selectors")
+
+        async def close(self):
+            calls["closed"] += 1
+
+    class _Context:
+        async def new_page(self):
+            return _Page()
+
+    class _Browser:
+        contexts = []
+
+        async def new_context(self, **kw):
+            return _Context()
+
+    class _Launcher:
+        async def __aenter__(self):
+            return _Browser()
+
+        async def __aexit__(self, *a):
+            return False
+
+    async def _launch(**_kw):
+        return _Launcher()
+
+    async def _no_click(page, attempts=25):
+        return True
+
+    monkeypatch.setattr("turnstile.solve.cloakbrowser.launch_async", _launch)
+    monkeypatch.setattr("turnstile.solve._click_turnstile_checkbox", _no_click)
+    return calls
+
+
+def test_realpage_landed_url_is_the_redirect_target(monkeypatch):
+    """The authorize URL the caller needs is where goto ended up, not the entry URL."""
+    redirect = "https://app.example.com/api/auth/authorize?state=srv&client_id=kilo"
+    calls = _landed_fakes(monkeypatch, redirect_to=redirect)
+
+    r = asyncio.run(solve_turnstile_realpage("https://app.example.com/", "0xSITEKEY"))
+
+    assert calls["events"][0] == ("goto", "https://app.example.com/")
+    assert r["landed_url"] == redirect
+    assert r["landed_title"] == "Authorize"
+
+
+def test_realpage_landed_url_is_the_requested_url_without_a_redirect(monkeypatch):
+    _landed_fakes(monkeypatch)
+
+    r = asyncio.run(solve_turnstile_realpage("https://dahl.example.com/account", "0xSITEKEY"))
+
+    assert r["landed_url"] == "https://dahl.example.com/account"
+    assert r["landed_title"] == "Sign in"
+
+
+def test_navigate_pre_action_moves_landed_url_before_the_widget_mounts(monkeypatch):
+    """Entry 0 of the OAuth chain: the caller drives a server-issued authorize URL."""
+    target = "https://app.example.com/api/auth/authorize?state=srv"
+    calls = _landed_fakes(monkeypatch)
+
+    r = asyncio.run(solve_turnstile_realpage(
+        "https://app.example.com/", "0xSITEKEY", timeout_s=5,
+        pre_actions=[{"type": "navigate", "value": target}]))
+
+    gotos = [e for e in calls["events"] if e[0] == "goto"]
+    assert gotos == [("goto", "https://app.example.com/"), ("goto", target)]
+    assert calls["events"].index(("widget", None)) == 2, "widget mounted before the navigate"
+    assert r["landed_url"] == target
+
+
+def test_landed_title_is_bounded_to_200_chars(monkeypatch):
+    _landed_fakes(monkeypatch, title="T" * 500)
+
+    r = asyncio.run(solve_turnstile_realpage("https://app.example.com/", "0xSITEKEY"))
+
+    assert r["landed_title"] == "T" * 200
+
+
+def test_realpage_nav_failure_reports_where_the_browser_ended_up(monkeypatch):
+    calls = _landed_fakes(monkeypatch, title="Problem loading page",
+                          goto_error=TimeoutError("page.goto: Timeout 45000ms exceeded"))
+
+    r = asyncio.run(solve_turnstile_realpage("https://dead.example.com/", "0xSITEKEY"))
+
+    assert r["error"].startswith("nav_failed: ")
+    assert r["landed_url"] == "chrome-error://chromewebdata/"
+    assert r["landed_title"] == "Problem loading page"
+    assert calls["events"] == [("goto", "https://dead.example.com/")]
+    assert calls["closed"] == 1
+
+
+def test_realpage_result_adds_exactly_the_two_landed_keys(monkeypatch):
+    _landed_fakes(monkeypatch)
+
+    r = asyncio.run(solve_turnstile_realpage("https://app.example.com/", "0xSITEKEY"))
+
+    assert set(r) == {"token", "token_source", "verify_success", "method", "elapsed",
+                      "landed_url", "landed_title",
+                      "user_agent", "cf_clearance", "cookies", "browser"}

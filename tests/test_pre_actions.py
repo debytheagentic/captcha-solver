@@ -112,7 +112,6 @@ def test_solve_reports_pre_action_failure_as_400(monkeypatch, public_dns):
                          "Cannot find context with specified id" + "\nCall log")
 
     monkeypatch.setattr("recaptcha.solve.solve_recaptcha_v2_realpage", _fail)
-
     r = client.post("/solve", json={
         "type": "recaptcha", "version": "v2", "real_page": True,
         "sitekey": "6LeIxAcTAAAAAJcZVRqyHh71UMIEGNQ_MXjiZKhI",
@@ -120,3 +119,18 @@ def test_solve_reports_pre_action_failure_as_400(monkeypatch, public_dns):
 
     assert r.status_code == 400
     assert r.json()["detail"].startswith("pre_action_failed:")
+
+
+def test_solve_rejects_a_navigate_pre_action_to_a_private_host():
+    """navigate is the only pre-action that leaves the guarded page — it gets the
+    same SSRF guard as url/post_fetch, before the solver is ever dispatched."""
+    r = client.post("/solve", json={
+        "type": "turnstile", "real_page": True, "sitekey": "0xSITEKEY",
+        # A numeric public literal: _validate_urls resolves the request url too, and
+        # a hostname here would make this test flake on a transient DNS outage (502).
+        "url": "https://93.184.216.34/",
+        "pre_actions": [{"type": "navigate",
+                         "value": "http://169.254.169.254/latest/meta-data/"}]})
+
+    assert r.status_code == 400
+    assert r.json()["detail"].startswith("pre_actions.navigate.value:")
