@@ -111,11 +111,12 @@ def test_postfetch_model_accepts_str_and_dict_body():
 
 # ── In-page fetch shape (node) ──────────────────────────────────────
 
-def _node_probe(args: dict, *, throw: bool = False) -> dict:
+def _node_probe(args: dict, *, throw: bool = False, stub: str = None) -> dict:
     handler = ("throw new Error('boom');" if throw else
-               "captured.push({u, init});"
-               "return {status: 207, text: async () => 'payload',"
-               " headers: new Headers([['X-Custom', 'v'], ['Content-Type', 'text/html']])};")
+               "captured.push({u, init});" +
+               (stub or "return {status: 207, text: async () => 'payload',"
+                        " headers: new Headers([['X-Custom', 'v'],"
+                        " ['Content-Type', 'text/html']])};"))
     harness = f"""
 const fn = ({_FETCH_JS});
 const captured = [];
@@ -179,6 +180,22 @@ def test_thrown_fetch_returns_uniform_failure_shape():
     probe = _node_probe({"u": "https://t.example/api", "m": "POST", "b": "{}", "h": {}},
                         throw=True)
     assert probe["r"] == {"status": 0, "body": "Error: boom", "headers": {}}
+
+
+@pytest.mark.skipif(NODE is None, reason="node not available")
+def test_manual_redirect_reaches_fetch_init():
+    probe = _node_probe(
+        {"u": "https://uts.example/api/email/code", "m": "POST", "b": "code=1",
+         "h": {}, "rd": "manual"},
+        stub="return {status: 302, text: async () => '',"
+             " headers: new Headers([['Location', '/signin/create?id=abc']])};")
+    assert probe["captured"][0]["init"]["redirect"] == "manual"
+    assert probe["captured"][0]["init"]["method"] == "POST"
+    # The stub pins the JS boundary only: it hands the engine's response back unmodified.
+    # Chromium itself filters manual redirects to an opaque response (status 0, empty
+    # headers) even same-origin — see the note on _FETCH_JS.
+    assert probe["r"] == {"status": 302, "body": "",
+                          "headers": {"location": "/signin/create?id=abc"}}
 
 
 # ── wait_for / capture_location ─────────────────────────────────────
@@ -488,6 +505,43 @@ def test_location_capture_without_location_leaves_placeholder():
     ]
     asyncio.run(run_post_fetch(page, entries, "TOK"))
     assert page.calls[1]["b"] == "id=__ID__"
+
+
+# ── redirect mode ───────────────────────────────────────────────────
+
+def test_manual_redirect_feeds_location_capture():
+    page = _ChainPage([
+        {"status": 302, "body": "", "headers": {
+            "location": "https://uts.example/signin/create?id=9f2c17ab"}},
+        {"status": 200, "body": "ok", "headers": {}},
+    ])
+    entries = [
+        {"url": "https://uts.example/api/email/code", "method": "POST",
+         "body": "code=123456", "redirect": "manual",
+         "capture_location": {"regex": r"[?&]id=([^&]+)", "placeholder": "__ID__"}},
+        {"url": "https://uts.example/api/signin/create", "method": "POST",
+         "body": "id=__ID__"},
+    ]
+    out = asyncio.run(run_post_fetch(page, entries, "TOK"))
+    assert page.calls[0]["rd"] == "manual"
+    assert out[0]["status"] == 302                     # real status, not a followed 200
+    assert page.calls[1]["b"] == "id=9f2c17ab"
+
+
+def test_absent_redirect_keeps_evaluate_args_identical():
+    arg, _ = _run({"method": "POST", "body": {"a": 1}})
+    assert arg == {"u": "https://t.example/api", "m": "POST", "b": '{"a": 1}', "h": {}}
+
+
+def test_explicit_follow_is_same_request_as_absent():
+    arg, _ = _run({"method": "POST", "body": {"a": 1}, "redirect": "follow"})
+    assert arg == {"u": "https://t.example/api", "m": "POST", "b": '{"a": 1}', "h": {}}
+
+
+@pytest.mark.parametrize("value", ["MANUAL", "manual_redirect", "", "no-follow"])
+def test_invalid_redirect_rejected_at_validation(value):
+    with pytest.raises(ValueError):
+        PostFetch(url="https://t.example/api", redirect=value)
 
 
 class _FlowPage:

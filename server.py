@@ -7,7 +7,7 @@ import os
 import sys
 import time
 from collections import deque
-from typing import Any, Optional, Union
+from typing import Any, Literal, Optional, Union
 
 from fastapi import Body, Depends, FastAPI, HTTPException, Query
 from fastapi.security import HTTPBearer
@@ -208,6 +208,11 @@ class PostFetch(BaseModel):
     capture_location: Optional[LocationCapture] = Field(
         None, description="Capture group 1 of this entry's Location response header and "
         "substitute it for `placeholder` in subsequent entries.")
+    redirect: Optional[Literal["follow", "manual"]] = Field(
+        None, description="Fetch redirect mode; absent = browser default (follow). "
+        "\"manual\" stops the browser following the redirect, but Chromium returns an "
+        "opaque-redirect response there (status 0, empty headers), so Location is not "
+        "readable and capture_location cannot use it.")
 
 
 class SolveRequest(BaseModel):

@@ -29,15 +29,19 @@ _POLL_MAX_BYTES = 1 << 20
 # opt-in (tests toggle it on this module at call time).
 _ALLOW_PRIVATE = os.getenv("SOLVER_ALLOW_PRIVATE") == "1"
 
-# Parameterized fetch: caller values (url, method, body, headers) arrive as
+# Parameterized fetch: caller values (url, method, body, headers, redirect) arrive as
 # evaluate() args, NEVER interpolated into JS source — safe against quotes/injection.
 # GET/HEAD carry no body (fetch throws on one); Content-Type is only implied by a
 # JSON body, and caller headers win on a clash. Response headers come back lowercased.
+# `rd` is only sent for a non-default mode (i.e. "manual"), so the init object is
+# otherwise exactly the pre-existing request. Chromium answers redirect:"manual" with an
+# opaque-redirect response (status 0, empty headers) — Location is not readable there.
 _FETCH_JS = (
-    "async ({u, m, b, h}) => { try {"
+    "async ({u, m, b, h, rd}) => { try {"
     " const bodiless = ['GET', 'HEAD'].includes(m.toUpperCase());"
     " const headers = bodiless ? {...h} : {'Content-Type': 'application/json', ...h};"
     " const init = {method: m, headers, credentials: 'include'};"
+    " if (rd) init.redirect = rd;"
     " if (!bodiless) init.body = b;"
     " const r = await fetch(u, init);"
     " return {status: r.status, body: await r.text(), headers: Object.fromEntries(r.headers)};"
@@ -280,10 +284,16 @@ def route_glob(url: str) -> str:
 
 
 async def fetch_from_page(page, url: str, method: str, body: str,
-                          headers: dict = None) -> dict:
-    """One parameterized fetch from the page's session. Returns {status, body, headers}."""
-    return await page.evaluate(_FETCH_JS, {"u": url, "m": method.upper(), "b": body,
-                                           "h": headers or {}})
+                          headers: dict = None, redirect: str = None) -> dict:
+    """One parameterized fetch from the page's session. Returns {status, body, headers}.
+
+    `redirect` reaches the page as `rd` only when it changes the request: absent and an
+    explicit "follow" (the fetch default) both send the pre-existing args unchanged.
+    """
+    args = {"u": url, "m": method.upper(), "b": body, "h": headers or {}}
+    if redirect and redirect != "follow":
+        args["rd"] = redirect
+    return await page.evaluate(_FETCH_JS, args)
 
 
 def _substitute(text: str, subs: dict) -> str:
@@ -497,7 +507,8 @@ async def run_post_fetch(page, post_fetch: list, token: str, deadline=None) -> l
         headers = {str(k): _substitute(str(v), subs)
                    for k, v in (pf.get("headers") or {}).items()}
         try:
-            fr = await fetch_from_page(page, pf_url, pf_method, body_str, headers)
+            fr = await fetch_from_page(page, pf_url, pf_method, body_str, headers,
+                                       pf.get("redirect"))
             log.info("post_fetch %s: %d", pf_url, fr["status"])
             results.append({"url": pf_url, **fr})
         except Exception as e:
