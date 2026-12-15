@@ -9,14 +9,17 @@ import json
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import common.browser as browser
 from common.browser import _FETCH_JS, run_post_fetch
 from server import PostFetch
+from turnstile.solve import _GET_TOKEN_JS, _TOKEN_SOURCE_JS, _realpage_flow
 
 NODE = shutil.which("node")
 
@@ -175,3 +178,207 @@ def test_thrown_fetch_returns_uniform_failure_shape():
     probe = _node_probe({"u": "https://t.example/api", "m": "POST", "b": "{}", "h": {}},
                         throw=True)
     assert probe["r"] == {"status": 0, "body": "Error: boom", "headers": {}}
+
+
+# ── wait_for / capture_location ─────────────────────────────────────
+
+class _ChainPage(_Page):
+    """Stub page returning one canned result per evaluate() call (last one repeats)."""
+
+    def __init__(self, results):
+        self.results = list(results)
+        self.calls = []
+
+    async def evaluate(self, js, arg):
+        self.calls.append(arg)
+        result = self.results.pop(0) if len(self.results) > 1 else self.results[0]
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+
+def _poll_stub(monkeypatch, polls):
+    """Replace the blocking GET with a scripted sequence; the last item repeats."""
+    calls = []
+    state = {"i": 0}
+
+    def fake_poll(url, headers, timeout_s):
+        calls.append({"url": url, "headers": headers})
+        item = polls[state["i"]] if state["i"] < len(polls) else polls[-1]
+        state["i"] += 1
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    monkeypatch.setattr(browser, "_poll_once", fake_poll)
+    return calls
+
+
+def _wait_entry(**overrides):
+    entry = {"url": "https://t.example/api", "method": "POST", "body": "code=__CODE__",
+             "wait_for": {"kind": "http_poll", "url": "https://inbox.example/api",
+                          "regex": r"enter this code:\s*(\d{6})", "group": 1,
+                          "placeholder": "__CODE__", "timeout_s": 5, "interval_s": 0.05}}
+    entry.update(overrides)
+    return entry
+
+
+def test_wait_for_substitutes_captured_group_into_body(monkeypatch):
+    polls = _poll_stub(monkeypatch, [(200, "waiting"), (200, "waiting"),
+                                     (200, "enter this code: 123456")])
+    page = _Page({"status": 200, "body": "ok", "headers": {}})
+    out = asyncio.run(run_post_fetch(page, [_wait_entry()], "TOK"))
+    assert len(polls) == 3
+    assert page.calls[0]["b"] == "code=123456"
+    assert page.calls[0]["h"] == {}
+    assert out[0] == {"url": "https://t.example/api", "status": 200, "body": "ok",
+                      "headers": {}}
+
+
+def test_wait_for_substitutes_captured_group_into_headers(monkeypatch):
+    _poll_stub(monkeypatch, [(200, "enter this code: 654321")])
+    page = _Page({"status": 200, "body": "ok", "headers": {}})
+    entry = _wait_entry(headers={"x-otp": "__OTP__"},
+                        wait_for={"kind": "http_poll", "url": "https://inbox.example/api",
+                                  "regex": r"enter this code:\s*(\d{6})", "group": 1,
+                                  "placeholder": "__OTP__", "timeout_s": 5,
+                                  "interval_s": 0.05})
+    asyncio.run(run_post_fetch(page, [entry], "TOK"))
+    assert page.calls[0]["h"] == {"x-otp": "654321"}
+    assert page.calls[0]["b"] == "code=__CODE__"
+
+
+def test_wait_for_timeout_fails_entry_and_later_entries_run(monkeypatch):
+    polls = _poll_stub(monkeypatch, [(200, "no code yet")])
+    page = _Page({"status": 200, "body": "ok", "headers": {}})
+    entries = [
+        _wait_entry(wait_for={"kind": "http_poll", "url": "https://inbox.example/api",
+                              "regex": r"(\d{6})", "timeout_s": 0.1, "interval_s": 5}),
+        {"url": "https://t.example/next", "method": "POST", "body": "id=__ID__"},
+    ]
+    out = asyncio.run(run_post_fetch(page, entries, "TOK"))
+    assert len(polls) == 1
+    assert len(page.calls) == 1
+    assert page.calls[0] == {"u": "https://t.example/next", "m": "POST",
+                             "b": "id=__ID__", "h": {}}
+    assert out[0] == {"url": "https://t.example/api", "status": 0,
+                      "body": "wait_for timed out after 0.1s: no match "
+                              "(polls=1, errors=0)", "headers": {}}
+    assert out[1]["status"] == 200
+
+
+def test_poll_errors_and_5xx_are_not_matches(monkeypatch):
+    _poll_stub(monkeypatch, [ConnectionError("refused"),
+                             (503, "enter this code: 111111"),
+                             (200, "enter this code: 222222")])
+    page = _Page({"status": 200, "body": "ok", "headers": {}})
+    out = asyncio.run(run_post_fetch(page, [_wait_entry()], "TOK"))
+    assert page.calls[0]["b"] == "code=222222"
+    assert out[0]["status"] == 200
+
+
+def test_wait_for_timeout_is_clamped_to_ceiling_and_deadline(monkeypatch):
+    assert browser._wait_budget({"timeout_s": 999}, None) == browser._POST_FETCH_WAIT_CEILING_S
+    remaining = browser._wait_budget({"timeout_s": 120}, time.monotonic() + 2)
+    assert 0 < remaining <= 2
+
+    monkeypatch.setattr(browser, "_POST_FETCH_WAIT_CEILING_S", 0.1)
+    polls = _poll_stub(monkeypatch, [(200, "no code")])
+    page = _Page({"status": 200, "body": "ok", "headers": {}})
+    entry = _wait_entry(wait_for={"kind": "http_poll", "url": "https://inbox.example/api",
+                                  "regex": r"(\d{6})", "timeout_s": 999, "interval_s": 5})
+    out = asyncio.run(run_post_fetch(page, [entry], "TOK"))
+    assert len(polls) == 1
+    assert out[0]["body"].startswith("wait_for timed out after 0.1s:")
+
+
+def test_entry_without_wait_for_is_byte_identical(monkeypatch):
+    def must_not_poll(*_a):
+        raise AssertionError("polled without wait_for")
+
+    monkeypatch.setattr(browser, "_poll_once", must_not_poll)
+    page = _Page({"status": 200, "body": "ok", "headers": {"x-a": "b"}})
+    entry = {"url": "https://t.example/api", "method": "POST",
+             "body": "a=1&token=__TOKEN__",
+             "headers": {"x-a": "b", "x-token": "__TOKEN__"}}
+    out = asyncio.run(run_post_fetch(page, [entry], "TOK"))
+    assert page.calls == [{"u": "https://t.example/api", "m": "POST",
+                           "b": "a=1&token=TOK",
+                           "h": {"x-a": "b", "x-token": "__TOKEN__"}}]
+    assert out == [{"url": "https://t.example/api", "status": 200, "body": "ok",
+                    "headers": {"x-a": "b"}}]
+
+
+def test_location_capture_feeds_later_entries():
+    page = _ChainPage([
+        {"status": 302, "body": "", "headers": {
+            "location": "https://auth.example/callback/abc123?state=x"}},
+        {"status": 200, "body": "ok", "headers": {}},
+    ])
+    entries = [
+        {"url": "https://t.example/start", "method": "POST", "body": "step=start",
+         "capture_location": {"regex": r"/callback/([^?]+)", "placeholder": "__ID__"}},
+        {"url": "https://t.example/create", "method": "POST", "body": "id=__ID__",
+         "headers": {"x-id": "__ID__"}},
+    ]
+    asyncio.run(run_post_fetch(page, entries, "TOK"))
+    assert page.calls[1] == {"u": "https://t.example/create", "m": "POST",
+                             "b": "id=abc123", "h": {"x-id": "abc123"}}
+
+
+def test_location_capture_without_location_leaves_placeholder():
+    page = _ChainPage([
+        {"status": 200, "body": "", "headers": {}},
+        {"status": 200, "body": "ok", "headers": {}},
+    ])
+    entries = [
+        {"url": "https://t.example/start", "method": "POST",
+         "capture_location": {"regex": r"/callback/(\w+)"}},
+        {"url": "https://t.example/create", "method": "POST", "body": "id=__ID__"},
+    ]
+    asyncio.run(run_post_fetch(page, entries, "TOK"))
+    assert page.calls[1]["b"] == "id=__ID__"
+
+
+class _FlowPage:
+    """Minimal page for _realpage_flow: the cookie jar only fills once a post_fetch fires."""
+
+    def __init__(self):
+        self.jar = []
+
+    async def goto(self, *a, **kw):
+        pass
+
+    async def close(self):
+        pass
+
+    async def evaluate(self, js, arg=None):
+        if js is _GET_TOKEN_JS:
+            return "FLOWTOKEN"
+        if js is _TOKEN_SOURCE_JS:
+            return "widget"
+        if js == "() => navigator.userAgent":
+            return "Chrome/146.0.0.0"
+        if js is _FETCH_JS:
+            self.jar = [{"name": "sid", "value": "SESSION"}]
+            return {"status": 200, "body": "ok", "headers": {}}
+        raise AssertionError(f"unexpected js: {js!r}")
+
+    @property
+    def context(self):
+        return self
+
+    async def cookies(self):
+        return list(self.jar)
+
+
+def test_realpage_flow_fingerprints_after_post_fetch():
+    page = _FlowPage()
+    result = asyncio.run(_realpage_flow(
+        page, url="https://t.example/login", sitekey=None, timeout_s=30,
+        pre_actions=None, post_fetch=[{"url": "https://t.example/api",
+                                       "body": {"token": "__TOKEN__"}}],
+        action=None, cdata=None, managed=True, t0=time.monotonic()))
+    assert result["token"] == "FLOWTOKEN"
+    assert result["post_fetch"][0]["status"] == 200
+    assert result["cookies"] == [{"name": "sid", "value": "SESSION"}]

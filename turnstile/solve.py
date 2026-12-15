@@ -594,17 +594,20 @@ async def _realpage_flow(page, *, url, sitekey, timeout_s, pre_actions, post_fet
         else:
             await _log_no_token(page, branch)
 
-        fp = await _fingerprint(page)
         result = {"token": token,
                   "token_source": source,
                   "verify_success": bool(token),
                   "method": "real-page",
-                  "elapsed": round(time.monotonic() - t0, 1), **fp}
+                  "elapsed": round(time.monotonic() - t0, 1)}
 
-        # Post_fetch from the same session (parameterized — injection-safe).
+        # Post_fetch from the same session (parameterized — injection-safe). Waits for
+        # late inputs are bounded by the solve deadline. The fingerprint runs AFTER the
+        # chain so cookies it sets are part of the returned jar.
         if post_fetch and token:
-            result["post_fetch"] = await run_post_fetch(page, post_fetch, token)
+            result["post_fetch"] = await run_post_fetch(page, post_fetch, token,
+                                                        deadline=hard_deadline)
 
+        result.update(await _fingerprint(page))
         return result
     finally:
         await page.close()

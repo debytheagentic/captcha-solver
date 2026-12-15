@@ -9,8 +9,18 @@ import json
 import logging
 import os
 import re
+import time
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 
 log = logging.getLogger(__name__)
+
+# wait_for bounds: the hard ceiling wins over the entry's timeout_s, and both are
+# further clipped by the solve's own deadline.
+_POST_FETCH_WAIT_CEILING_S = 300.0
+_POST_FETCH_WAIT_DEFAULT_S = 120.0
+_POST_FETCH_POLL_INTERVAL_S = 5.0
+_POLL_MAX_BYTES = 1 << 20
 
 # Parameterized fetch: caller values (url, method, body, headers) arrive as
 # evaluate() args, NEVER interpolated into JS source — safe against quotes/injection.
@@ -269,25 +279,162 @@ async def fetch_from_page(page, url: str, method: str, body: str,
                                            "h": headers or {}})
 
 
-async def run_post_fetch(page, post_fetch: list, token: str) -> list:
+def _substitute(text: str, subs: dict) -> str:
+    for placeholder, value in subs.items():
+        text = text.replace(placeholder, value)
+    return text
+
+
+def _poll_once(url: str, headers: dict, timeout_s: float) -> tuple:
+    """One plain server-side HTTP GET (not the browser). Returns (status, body).
+
+    Non-2xx raises HTTPError; its body is discarded so an error page can never match.
+    """
+    req = Request(url, headers=headers or {}, method="GET")
+    try:
+        with urlopen(req, timeout=timeout_s) as r:
+            return r.status, r.read(_POLL_MAX_BYTES).decode("utf-8", "replace")
+    except HTTPError as e:
+        return e.code, ""
+
+
+def _wait_budget(wait: dict, deadline=None) -> float:
+    """Effective wait seconds: entry timeout, capped by the ceiling and the solve deadline."""
+    timeout_s = wait.get("timeout_s")
+    if timeout_s is None:
+        timeout_s = _POST_FETCH_WAIT_DEFAULT_S
+    budget = min(float(timeout_s), _POST_FETCH_WAIT_CEILING_S)
+    if deadline is not None:
+        budget = min(budget, deadline - time.monotonic())
+    return max(0.0, budget)
+
+
+class _WaitFailed(RuntimeError):
+    pass
+
+
+async def _await_value(wait: dict, deadline=None) -> str:
+    """Poll wait["url"] until wait["regex"] matches a 2xx body; return the captured group.
+
+    Connection errors and non-2xx responses are not matches: they are counted and the
+    poll continues. The wait is bounded by the entry timeout, the module ceiling, and
+    the solve deadline.
+    """
+    try:
+        pattern = re.compile(wait["regex"])
+        group = int(wait.get("group", 1))
+    except (re.error, TypeError, ValueError) as e:
+        raise _WaitFailed(f"wait_for_failed: bad regex/group: {e}") from e
+    url = wait.get("url") or ""
+    if not url:
+        raise _WaitFailed("wait_for_failed: no url")
+    headers = {str(k): str(v) for k, v in (wait.get("headers") or {}).items()}
+    interval_s = wait.get("interval_s")
+    if interval_s is None:
+        interval_s = _POST_FETCH_POLL_INTERVAL_S
+    interval = max(0.05, float(interval_s))
+    budget = _wait_budget(wait, deadline)
+    end = time.monotonic() + budget
+    polls = errors = 0
+    last_error = ""
+    while True:
+        left = end - time.monotonic()
+        if left <= 0:
+            break
+        polls += 1
+        try:
+            status, body = await asyncio.to_thread(
+                _poll_once, url, headers, max(0.5, min(10.0, left)))
+        except Exception as e:
+            errors += 1
+            last_error = f"{type(e).__name__}: {e}"
+        else:
+            if 200 <= status < 300:
+                m = pattern.search(body)
+                if m:
+                    try:
+                        return m.group(group)
+                    except IndexError as e:
+                        raise _WaitFailed(
+                            f"wait_for_failed: regex has no group {group}") from e
+            else:
+                errors += 1
+                last_error = f"HTTP {status}"
+        left = end - time.monotonic()
+        if left <= 0:
+            break
+        await asyncio.sleep(min(interval, left))
+    detail = f"polls={polls}, errors={errors}"
+    if last_error:
+        detail += f", last={last_error}"
+    raise _WaitFailed(f"wait_for timed out after {budget:.1f}s: no match ({detail})")
+
+
+def _capture_location(pf_url: str, cap: dict, response: dict, subs: dict) -> None:
+    """Store group 1 of the response Location header under cap["placeholder"]."""
+    location = (response.get("headers") or {}).get("location")
+    if not location:
+        log.warning("post_fetch %s: capture_location: no Location header", pf_url)
+        return
+    try:
+        m = re.search(cap["regex"], location)
+    except (re.error, TypeError) as e:
+        log.warning("post_fetch %s: capture_location bad regex: %s", pf_url, e)
+        return
+    if not m:
+        log.warning("post_fetch %s: capture_location: %r did not match %r",
+                    pf_url, cap["regex"], location)
+        return
+    try:
+        subs[str(cap.get("placeholder", "__ID__"))] = m.group(1)
+    except IndexError:
+        log.warning("post_fetch %s: capture_location regex has no group 1", pf_url)
+
+
+async def run_post_fetch(page, post_fetch: list, token: str, deadline=None) -> list:
     """Run post_fetch API calls from the SAME browser session (keeps cookies/origin).
 
     Each entry: {"url": ..., "method": "POST", "body": {...} | "...", "headers": {...}}.
     A dict body is JSON-encoded; a string body is sent verbatim (form-urlencoded etc.).
-    `__TOKEN__` is replaced with the solved token in both. All values are
+    `__TOKEN__` is replaced with the solved token in the body. All values are
     passed as evaluate() args (never interpolated into JS source). GET/HEAD send no
     body. Each result carries {url, status, body, headers}.
+
+    Optional wait_for: before the entry fires, poll wait_for["url"] with a plain
+    server-side GET until wait_for["regex"] matches a 2xx body; the captured group
+    replaces wait_for["placeholder"] in this entry's body and headers. A wait that
+    times out (or outlives `deadline`) fails the entry without firing the fetch;
+    later entries still run.
+    Optional capture_location: group 1 of this entry's Location response header is
+    substituted for its placeholder in subsequent entries.
     """
     results = []
+    subs = {}
     for pf in post_fetch:
         pf_url = pf["url"]
+        wait = pf.get("wait_for")
+        if wait:
+            if wait.get("kind", "http_poll") != "http_poll":
+                err = f"wait_for_failed: unsupported kind: {wait.get('kind')}"
+                log.warning("post_fetch %s: %s", pf_url, err)
+                results.append({"url": pf_url, "status": 0, "body": err, "headers": {}})
+                continue
+            try:
+                value = await _await_value(wait, deadline)
+            except _WaitFailed as e:
+                log.warning("post_fetch %s: %s", pf_url, e)
+                results.append({"url": pf_url, "status": 0, "body": str(e), "headers": {}})
+                continue
+            subs[str(wait.get("placeholder", "__CODE__"))] = value
         pf_method = pf.get("method", "POST")
         pf_body = pf.get("body")
         if pf_body is None:
             pf_body = {}
         body_str = (pf_body if isinstance(pf_body, str)
                     else json.dumps(pf_body)).replace("__TOKEN__", token)
-        headers = {str(k): str(v) for k, v in (pf.get("headers") or {}).items()}
+        body_str = _substitute(body_str, subs)
+        headers = {str(k): _substitute(str(v), subs)
+                   for k, v in (pf.get("headers") or {}).items()}
         try:
             fr = await fetch_from_page(page, pf_url, pf_method, body_str, headers)
             log.info("post_fetch %s: %d", pf_url, fr["status"])
@@ -295,4 +442,8 @@ async def run_post_fetch(page, post_fetch: list, token: str) -> list:
         except Exception as e:
             log.warning("post_fetch %s failed: %s", pf_url, e)
             results.append({"url": pf_url, "status": 0, "body": str(e), "headers": {}})
+            continue
+        cap = pf.get("capture_location")
+        if cap:
+            _capture_location(pf_url, cap, fr, subs)
     return results

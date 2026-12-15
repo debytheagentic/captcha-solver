@@ -120,6 +120,8 @@ def _validate_urls(req: "SolveRequest"):
     assert_public_url(req.page_url, "page_url", _ALLOW_PRIVATE)
     for pf in (req.post_fetch or []):
         assert_public_url(pf.url, "post_fetch.url", _ALLOW_PRIVATE)
+        if pf.wait_for:
+            assert_public_url(pf.wait_for.url, "post_fetch.wait_for.url", _ALLOW_PRIVATE)
 
 
 class PreAction(BaseModel):
@@ -132,6 +134,33 @@ class PreAction(BaseModel):
     value: Optional[str] = Field(
         None, description="Value for fill/select/press, or seconds for wait")
     timeout: Optional[int] = Field(10000, description="Element wait timeout (ms)")
+
+
+class WaitFor(BaseModel):
+    """Poll an external URL for a late input (e.g. an emailed OTP) before a post_fetch fires."""
+    kind: str = Field("http_poll", description="Only http_poll is implemented.")
+    url: str = Field(..., description="Polled with a plain server-side HTTP GET (no browser "
+                     "session). SSRF-guarded like the other caller URLs.",
+                     examples=["https://inbox.example/api/inbox?address=a@b.c"])
+    headers: Optional[dict] = Field(None, description="Headers for the poll GET.",
+                                    examples=[{"x-api-key": "..."}])
+    regex: str = Field(..., description="Matched against each 2xx response body. Only a 2xx "
+                       "body can match; errors are never treated as matches.",
+                       examples=[r"enter this code[^:]*:\s*(\d{6})"])
+    group: Optional[int] = Field(1, description="Capturing group substituted for the placeholder.")
+    placeholder: Optional[str] = Field(
+        "__CODE__", description="Replaced in THIS entry's body and headers with the captured group.")
+    timeout_s: Optional[float] = Field(
+        120, description="Max seconds to wait. Capped at 300 and by the solve deadline.")
+    interval_s: Optional[float] = Field(5, description="Seconds between polls.")
+
+
+class LocationCapture(BaseModel):
+    """Capture part of a post_fetch response Location header for later entries."""
+    regex: str = Field(..., description="Applied to the response Location header; group 1 is "
+                       "substituted into SUBSEQUENT entries.", examples=[r"/signin/email/(\w+)"])
+    placeholder: Optional[str] = Field(
+        "__ID__", description="Placeholder replaced in later entries' body and headers.")
 
 
 class PostFetch(BaseModel):
@@ -148,6 +177,13 @@ class PostFetch(BaseModel):
         None, description="Extra request headers, sent unchanged from the page's fetch. "
         "Forbidden ones (Host, Cookie, …) are dropped by the browser. Values are "
         "stringified.", examples=[{"x-cross-site-security": "dash"}])
+    wait_for: Optional[WaitFor] = Field(
+        None, description="Hold the session and poll an external URL until `regex` matches, "
+        "then substitute the captured group for `placeholder` in this entry's body and "
+        "headers. On timeout the entry fails (status 0) and its fetch is not fired.")
+    capture_location: Optional[LocationCapture] = Field(
+        None, description="Capture group 1 of this entry's Location response header and "
+        "substitute it for `placeholder` in subsequent entries.")
 
 
 class SolveRequest(BaseModel):
