@@ -33,9 +33,12 @@ _ALLOW_PRIVATE = os.getenv("SOLVER_ALLOW_PRIVATE") == "1"
 # evaluate() args, NEVER interpolated into JS source — safe against quotes/injection.
 # GET/HEAD carry no body (fetch throws on one); Content-Type is only implied by a
 # JSON body, and caller headers win on a clash. Response headers come back lowercased.
-# `rd` is only sent for a non-default mode (i.e. "manual"), so the init object is
-# otherwise exactly the pre-existing request. Chromium answers redirect:"manual" with an
-# opaque-redirect response (status 0, empty headers) — Location is not readable there.
+# `r.url` is the landed URL: the redirect target under the default "follow" mode, but
+# only the URL fetched under "manual". `rd` is sent only for a non-default mode, so the
+# init object is otherwise exactly the pre-existing request. Chromium answers
+# redirect:"manual" with an opaque-redirect response (status 0, type "opaqueredirect",
+# empty headers) even same-origin — Location is not readable there; that is why the
+# followed URL is returned too.
 _FETCH_JS = (
     "async ({u, m, b, h, rd}) => { try {"
     " const bodiless = ['GET', 'HEAD'].includes(m.toUpperCase());"
@@ -44,8 +47,9 @@ _FETCH_JS = (
     " if (rd) init.redirect = rd;"
     " if (!bodiless) init.body = b;"
     " const r = await fetch(u, init);"
-    " return {status: r.status, body: await r.text(), headers: Object.fromEntries(r.headers)};"
-    " } catch(e) { return {status: 0, body: String(e), headers: {}}; } }"
+    " return {status: r.status, body: await r.text(), url: r.url,"
+    " headers: Object.fromEntries(r.headers)};"
+    " } catch(e) { return {status: 0, body: String(e), headers: {}, url: ''}; } }"
 )
 
 
@@ -285,7 +289,11 @@ def route_glob(url: str) -> str:
 
 async def fetch_from_page(page, url: str, method: str, body: str,
                           headers: dict = None, redirect: str = None) -> dict:
-    """One parameterized fetch from the page's session. Returns {status, body, headers}.
+    """One parameterized fetch from the page's session.
+
+    Returns {status, body, headers, final_url}. `final_url` is the URL the response
+    landed on: the redirect target under the default "follow" mode, but the request
+    URL itself under "manual" (Chromium hides a manual redirect's target).
 
     `redirect` reaches the page as `rd` only when it changes the request: absent and an
     explicit "follow" (the fetch default) both send the pre-existing args unchanged.
@@ -293,7 +301,9 @@ async def fetch_from_page(page, url: str, method: str, body: str,
     args = {"u": url, "m": method.upper(), "b": body, "h": headers or {}}
     if redirect and redirect != "follow":
         args["rd"] = redirect
-    return await page.evaluate(_FETCH_JS, args)
+    fr = await page.evaluate(_FETCH_JS, args)
+    fr["final_url"] = fr.pop("url", "")
+    return fr
 
 
 def _substitute(text: str, subs: dict) -> str:
@@ -440,24 +450,41 @@ async def _await_value(wait: dict, deadline=None) -> str:
 
 
 def _capture_location(pf_url: str, cap: dict, response: dict, subs: dict) -> None:
-    """Store group 1 of the response Location header under cap["placeholder"]."""
+    """Store group 1 of the Location header, else of the response's final URL.
+
+    Chromium answers a manual redirect with an opaque response, so `Location` is
+    unreadable exactly where a redirect id lives. Under the default/follow mode the
+    landed URL carries that id, so `final_url` is the fallback. Under "manual" the
+    response was never followed and `final_url` is only the URL fetched: a redirect
+    target cannot appear there (the warning says so).
+    """
     location = (response.get("headers") or {}).get("location")
-    if not location:
-        log.warning("post_fetch %s: capture_location: no Location header", pf_url)
+    source, subject = "Location header", location
+    if not subject:
+        source, subject = "final_url", response.get("final_url")
+    if not subject:
+        log.warning("post_fetch %s: capture_location: no Location header or final_url",
+                    pf_url)
         return
     try:
-        m = re.search(cap["regex"], location)
+        m = re.search(cap["regex"], subject)
     except (re.error, TypeError) as e:
         log.warning("post_fetch %s: capture_location bad regex: %s", pf_url, e)
         return
     if not m:
-        log.warning("post_fetch %s: capture_location: %r did not match %r",
-                    pf_url, cap["regex"], location)
+        caveat = ("" if source == "Location header" else
+                  " (redirect=manual never exposes the redirect target as final_url)")
+        log.warning("post_fetch %s: capture_location: %r did not match %s %r%s",
+                    pf_url, cap["regex"], source, subject, caveat)
         return
     try:
-        subs[str(cap.get("placeholder", "__ID__"))] = m.group(1)
+        value = m.group(1)
     except IndexError:
         log.warning("post_fetch %s: capture_location regex has no group 1", pf_url)
+        return
+    subs[str(cap.get("placeholder", "__ID__"))] = value
+    log.info("post_fetch %s: capture_location: captured %r from %s",
+             pf_url, value, source)
 
 
 async def run_post_fetch(page, post_fetch: list, token: str, deadline=None) -> list:
@@ -467,7 +494,7 @@ async def run_post_fetch(page, post_fetch: list, token: str, deadline=None) -> l
     A dict body is JSON-encoded; a string body is sent verbatim (form-urlencoded etc.).
     `__TOKEN__` is replaced with the solved token in the body. All values are
     passed as evaluate() args (never interpolated into JS source). GET/HEAD send no
-    body. Each result carries {url, status, body, headers}.
+    body. Each result carries {url, status, body, headers, final_url}.
 
     Optional wait_for: before the entry fires, poll wait_for["url"] with a plain
     server-side GET until wait_for["regex"] matches a 2xx body; the captured group
@@ -476,8 +503,9 @@ async def run_post_fetch(page, post_fetch: list, token: str, deadline=None) -> l
     later entries still run. With wait_for["follow"], the list body only yields an
     id (follow["id_regex"]): `{id}` in follow["url"] is fetched URL-quoted and the
     regex must match the DETAIL body; detail failures are poll errors, not matches.
-    Optional capture_location: group 1 of this entry's Location response header is
-    substituted for its placeholder in subsequent entries.
+    Optional capture_location: group 1 of this entry's Location response header —
+    falling back to `final_url`, which under the default/follow mode is the landed
+    redirect URL — is substituted for its placeholder in subsequent entries.
     """
     results = []
     subs = {}
@@ -488,13 +516,15 @@ async def run_post_fetch(page, post_fetch: list, token: str, deadline=None) -> l
             if wait.get("kind", "http_poll") != "http_poll":
                 err = f"wait_for_failed: unsupported kind: {wait.get('kind')}"
                 log.warning("post_fetch %s: %s", pf_url, err)
-                results.append({"url": pf_url, "status": 0, "body": err, "headers": {}})
+                results.append({"url": pf_url, "status": 0, "body": err,
+                                "headers": {}, "final_url": ""})
                 continue
             try:
                 value = await _await_value(wait, deadline)
             except _WaitFailed as e:
                 log.warning("post_fetch %s: %s", pf_url, e)
-                results.append({"url": pf_url, "status": 0, "body": str(e), "headers": {}})
+                results.append({"url": pf_url, "status": 0, "body": str(e),
+                                "headers": {}, "final_url": ""})
                 continue
             subs[str(wait.get("placeholder", "__CODE__"))] = value
         pf_method = pf.get("method", "POST")
@@ -513,7 +543,8 @@ async def run_post_fetch(page, post_fetch: list, token: str, deadline=None) -> l
             results.append({"url": pf_url, **fr})
         except Exception as e:
             log.warning("post_fetch %s failed: %s", pf_url, e)
-            results.append({"url": pf_url, "status": 0, "body": str(e), "headers": {}})
+            results.append({"url": pf_url, "status": 0, "body": str(e),
+                            "headers": {}, "final_url": ""})
             continue
         cap = pf.get("capture_location")
         if cap:

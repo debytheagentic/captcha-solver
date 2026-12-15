@@ -6,6 +6,7 @@ node against a mocked fetch, self-skipping when node is absent.
 """
 import asyncio
 import json
+import logging
 import re
 import shutil
 import subprocess
@@ -54,7 +55,7 @@ def test_headers_forwarded_and_token_substituted():
     assert arg == {"u": "https://t.example/api", "m": "POST",
                    "b": '{"token": "TOK"}', "h": {"x-cross-site-security": "dash"}}
     assert out == [{"url": "https://t.example/api", "status": 200, "body": "ok",
-                    "headers": {"x-a": "b"}}]
+                    "headers": {"x-a": "b"}, "final_url": ""}]
 
 
 def test_header_values_stringified():
@@ -67,13 +68,13 @@ def test_get_still_returns_headers_key():
     assert arg["m"] == "GET"
     assert arg["h"] == {}
     assert out[0] == {"url": "https://t.example/api", "status": 200, "body": "ok",
-                      "headers": {"x-a": "b"}}
+                      "headers": {"x-a": "b"}, "final_url": ""}
 
 
 def test_python_exception_keeps_uniform_keys():
     _, out = _run({}, result=ValueError("evaluate exploded"))
     assert out == [{"url": "https://t.example/api", "status": 0,
-                    "body": "evaluate exploded", "headers": {}}]
+                    "body": "evaluate exploded", "headers": {}, "final_url": ""}]
 
 
 def test_string_body_passes_through_verbatim():
@@ -115,6 +116,7 @@ def _node_probe(args: dict, *, throw: bool = False, stub: str = None) -> dict:
     handler = ("throw new Error('boom');" if throw else
                "captured.push({u, init});" +
                (stub or "return {status: 207, text: async () => 'payload',"
+                        " url: 'https://t.example/api/landed',"
                         " headers: new Headers([['X-Custom', 'v'],"
                         " ['Content-Type', 'text/html']])};"))
     harness = f"""
@@ -165,21 +167,23 @@ def test_get_and_head_send_no_body_or_content_type(method):
     init = probe["captured"][0]["init"]
     assert "body" not in init
     assert init["headers"] == {}
-    assert set(probe["r"]) == {"status", "body", "headers"}
+    assert set(probe["r"]) == {"status", "body", "headers", "url"}
 
 
 @pytest.mark.skipif(NODE is None, reason="node not available")
 def test_response_headers_surface_lowercased():
     probe = _node_probe({"u": "https://t.example/api", "m": "POST", "b": "{}", "h": {}})
     assert probe["r"] == {"status": 207, "body": "payload",
-                          "headers": {"x-custom": "v", "content-type": "text/html"}}
+                          "headers": {"x-custom": "v", "content-type": "text/html"},
+                          "url": "https://t.example/api/landed"}
 
 
 @pytest.mark.skipif(NODE is None, reason="node not available")
 def test_thrown_fetch_returns_uniform_failure_shape():
     probe = _node_probe({"u": "https://t.example/api", "m": "POST", "b": "{}", "h": {}},
                         throw=True)
-    assert probe["r"] == {"status": 0, "body": "Error: boom", "headers": {}}
+    assert probe["r"] == {"status": 0, "body": "Error: boom", "headers": {},
+                          "url": ""}
 
 
 @pytest.mark.skipif(NODE is None, reason="node not available")
@@ -188,13 +192,14 @@ def test_manual_redirect_reaches_fetch_init():
         {"u": "https://uts.example/api/email/code", "m": "POST", "b": "code=1",
          "h": {}, "rd": "manual"},
         stub="return {status: 302, text: async () => '',"
+             " url: 'https://uts.example/api/email/code',"
              " headers: new Headers([['Location', '/signin/create?id=abc']])};")
     assert probe["captured"][0]["init"]["redirect"] == "manual"
     assert probe["captured"][0]["init"]["method"] == "POST"
     # The stub pins the JS boundary only: it hands the engine's response back unmodified.
     # Chromium itself filters manual redirects to an opaque response (status 0, empty
     # headers) even same-origin — see the note on _FETCH_JS.
-    assert probe["r"] == {"status": 302, "body": "",
+    assert probe["r"] == {"status": 302, "body": "", "url": "https://uts.example/api/email/code",
                           "headers": {"location": "/signin/create?id=abc"}}
 
 
@@ -250,7 +255,7 @@ def test_wait_for_substitutes_captured_group_into_body(monkeypatch):
     assert page.calls[0]["b"] == "code=123456"
     assert page.calls[0]["h"] == {}
     assert out[0] == {"url": "https://t.example/api", "status": 200, "body": "ok",
-                      "headers": {}}
+                      "headers": {}, "final_url": ""}
 
 
 def test_wait_for_substitutes_captured_group_into_headers(monkeypatch):
@@ -281,7 +286,7 @@ def test_wait_for_timeout_fails_entry_and_later_entries_run(monkeypatch):
                              "b": "id=__ID__", "h": {}}
     assert out[0] == {"url": "https://t.example/api", "status": 0,
                       "body": "wait_for timed out after 0.1s: no match "
-                              "(polls=1, errors=0)", "headers": {}}
+                              "(polls=1, errors=0)", "headers": {}, "final_url": ""}
     assert out[1]["status"] == 200
 
 
@@ -357,7 +362,7 @@ def test_follow_two_step_substitutes_code_from_detail(monkeypatch):
                      "https://inbox.example/api/inbox/abc%2F1?address=a@b.c"]
     assert page.calls[0]["b"] == "code=246810"
     assert out[0] == {"url": "https://t.example/api", "status": 200, "body": "ok",
-                      "headers": {}}
+                      "headers": {}, "final_url": ""}
 
 
 def test_follow_absent_is_byte_identical_single_step(monkeypatch):
@@ -367,7 +372,7 @@ def test_follow_absent_is_byte_identical_single_step(monkeypatch):
     assert page.calls == [{"u": "https://t.example/api", "m": "POST",
                            "b": "code=123456", "h": {}}]
     assert out == [{"url": "https://t.example/api", "status": 200, "body": "ok",
-                    "headers": {}}]
+                    "headers": {}, "final_url": ""}]
     assert len(polls) == 1
 
 
@@ -421,7 +426,7 @@ def test_follow_detail_shares_the_poll_budget(monkeypatch):
     assert calls == ["https://inbox.example/api/inbox?address=a@b.c"]
     assert out[0] == {"url": "https://t.example/api", "status": 0,
                       "body": "wait_for timed out after 0.1s: no match (polls=1, errors=0)",
-                      "headers": {}}
+                      "headers": {}, "final_url": ""}
 
 
 def test_follow_list_without_id_times_out_and_later_entries_run(monkeypatch):
@@ -438,7 +443,7 @@ def test_follow_list_without_id_times_out_and_later_entries_run(monkeypatch):
                            "b": "id=__ID__", "h": {}}]
     assert out[0] == {"url": "https://t.example/api", "status": 0,
                       "body": "wait_for timed out after 0.1s: no match "
-                              "(polls=1, errors=0)", "headers": {}}
+                              "(polls=1, errors=0)", "headers": {}, "final_url": ""}
     assert out[1]["status"] == 200
 
 
@@ -473,7 +478,7 @@ def test_entry_without_wait_for_is_byte_identical(monkeypatch):
                            "b": "a=1&token=TOK",
                            "h": {"x-a": "b", "x-token": "__TOKEN__"}}]
     assert out == [{"url": "https://t.example/api", "status": 200, "body": "ok",
-                    "headers": {"x-a": "b"}}]
+                    "headers": {"x-a": "b"}, "final_url": ""}]
 
 
 def test_location_capture_feeds_later_entries():
@@ -493,7 +498,7 @@ def test_location_capture_feeds_later_entries():
                              "b": "id=abc123", "h": {"x-id": "abc123"}}
 
 
-def test_location_capture_without_location_leaves_placeholder():
+def test_location_capture_without_location_leaves_placeholder(caplog):
     page = _ChainPage([
         {"status": 200, "body": "", "headers": {}},
         {"status": 200, "body": "ok", "headers": {}},
@@ -503,16 +508,57 @@ def test_location_capture_without_location_leaves_placeholder():
          "capture_location": {"regex": r"/callback/(\w+)"}},
         {"url": "https://t.example/create", "method": "POST", "body": "id=__ID__"},
     ]
-    asyncio.run(run_post_fetch(page, entries, "TOK"))
+    with caplog.at_level(logging.WARNING, logger="common.browser"):
+        asyncio.run(run_post_fetch(page, entries, "TOK"))
     assert page.calls[1]["b"] == "id=__ID__"
+    assert "no Location header or final_url" in caplog.text
 
 
 # ── redirect mode ───────────────────────────────────────────────────
 
-def test_manual_redirect_feeds_location_capture():
+def test_location_capture_falls_back_to_final_url():
+    """A followed 302 hides Location but lands on the URL carrying the id."""
+    uuid = "9f2c6d54-1111-4222-8333-444455556666"
     page = _ChainPage([
-        {"status": 302, "body": "", "headers": {
-            "location": "https://uts.example/signin/create?id=9f2c17ab"}},
+        {"status": 200, "body": "<title>Create your account</title>", "headers": {},
+         "url": f"https://uts.example/signin/create?id={uuid}"},
+        {"status": 200, "body": "ok", "headers": {}},
+    ])
+    entries = [
+        {"url": "https://uts.example/api/email/code", "method": "POST",
+         "body": "code=123456",
+         "capture_location": {"regex": r"[?&]id=([^&]+)", "placeholder": "__ID__"}},
+        {"url": "https://uts.example/api/signin/create", "method": "POST",
+         "body": "id=__ID__"},
+    ]
+    out = asyncio.run(run_post_fetch(page, entries, "TOK"))
+    assert out[0]["final_url"] == f"https://uts.example/signin/create?id={uuid}"
+    assert "rd" not in page.calls[0]                   # default follow, no redirect arg
+    assert page.calls[1]["b"] == f"id={uuid}"
+
+
+def test_location_header_wins_over_final_url():
+    page = _ChainPage([
+        {"status": 302, "body": "", "url": "https://auth.example/landed?id=from-url",
+         "headers": {"location": "https://auth.example/landed?id=from-header"}},
+        {"status": 200, "body": "ok", "headers": {}},
+    ])
+    entries = [
+        {"url": "https://t.example/start", "method": "POST", "body": "step=start",
+         "capture_location": {"regex": r"[?&]id=([^&]+)", "placeholder": "__ID__"}},
+        {"url": "https://t.example/create", "method": "POST", "body": "id=__ID__"},
+    ]
+    out = asyncio.run(run_post_fetch(page, entries, "TOK"))
+    assert out[0]["final_url"] == "https://auth.example/landed?id=from-url"
+    assert page.calls[1]["b"] == "id=from-header"
+
+
+def test_manual_redirect_exposes_no_redirect_target(caplog):
+    """Chromium answers redirect:"manual" opaque: no Location, and final_url is the
+    request URL, so a redirect id is never capturable on that path."""
+    page = _ChainPage([
+        {"status": 0, "body": "", "headers": {},
+         "url": "https://uts.example/api/email/code"},
         {"status": 200, "body": "ok", "headers": {}},
     ])
     entries = [
@@ -522,10 +568,27 @@ def test_manual_redirect_feeds_location_capture():
         {"url": "https://uts.example/api/signin/create", "method": "POST",
          "body": "id=__ID__"},
     ]
-    out = asyncio.run(run_post_fetch(page, entries, "TOK"))
+    with caplog.at_level(logging.WARNING, logger="common.browser"):
+        out = asyncio.run(run_post_fetch(page, entries, "TOK"))
     assert page.calls[0]["rd"] == "manual"
-    assert out[0]["status"] == 302                     # real status, not a followed 200
-    assert page.calls[1]["b"] == "id=9f2c17ab"
+    assert out[0]["status"] == 0                       # opaque, not a followed 200
+    assert page.calls[1]["b"] == "id=__ID__"
+    assert "did not match final_url" in caplog.text
+    assert "redirect=manual never exposes the redirect target" in caplog.text
+
+
+def test_failure_entry_carries_same_keys_as_success():
+    page = _ChainPage([
+        {"status": 200, "body": "ok", "headers": {}, "url": "https://t.example/landed"},
+        RuntimeError("evaluate exploded"),
+    ])
+    out = asyncio.run(run_post_fetch(page, [
+        {"url": "https://t.example/one"},
+        {"url": "https://t.example/two"},
+    ], "TOK"))
+    assert out[0]["final_url"] == "https://t.example/landed"
+    assert out[1]["final_url"] == ""
+    assert set(out[1]) == set(out[0])
 
 
 def test_absent_redirect_keeps_evaluate_args_identical():
