@@ -394,30 +394,58 @@ async def apply_cookies(page, cookies) -> None:
         raise ValueError(f"cookies: rejected by browser ({type(e).__name__})") from None
 
 
+async def _run_teardown_step(label: str, closer) -> None:
+    """One bounded close. A closer that ignores cancellation is abandoned at the
+    budget instead of stalling the teardown sequence."""
+    try:
+        task = asyncio.ensure_future(closer())
+    except BaseException as e:
+        log.debug("Teardown %s failed: %s", label,
+                  (str(e) or type(e).__name__).splitlines()[0]
+                  if isinstance(e, Exception) else type(e).__name__)
+        return
+    done, _ = await asyncio.wait({task}, timeout=_TEARDOWN_CLOSE_TIMEOUT_S)
+    if task not in done:
+        task.cancel()
+        log.debug("Teardown %s timed out after %.1fs", label, _TEARDOWN_CLOSE_TIMEOUT_S)
+        return
+    try:
+        task.result()
+    except BaseException as e:
+        log.debug("Teardown %s failed: %s", label,
+                  (str(e) or type(e).__name__).splitlines()[0]
+                  if isinstance(e, Exception) else type(e).__name__)
+
+
 async def close_page_context(page) -> None:
     """Airtight real_page teardown: close the page AND its browser context.
 
-    Each close is bounded + shielded so a wedged browser cannot stall the launch
-    context manager's unwind (which would leave the browser process tree alive);
-    a cancellation arriving mid-teardown is remembered, the remaining closes still
-    run, then the cancellation is re-raised.
+    The close sequence runs in its own task, sealed off from the caller's
+    cancellation; the caller awaits it with shield() and remembers any
+    CancelledError, so both closes still start and complete even when the solve
+    task is cancelled mid-teardown, then the cancellation is re-raised. Each close
+    is bounded by _TEARDOWN_CLOSE_TIMEOUT_S so a wedged browser cannot stall the
+    launch context manager's unwind, and a wedged page close still lets the
+    context close run.
     """
-    context = getattr(page, "context", None)
-    steps = [("page", getattr(page, "close", None))]
-    if context is not None and context is not page:
-        steps.append(("context", getattr(context, "close", None)))
+    async def _teardown():
+        context = getattr(page, "context", None)
+        steps = [("page", getattr(page, "close", None))]
+        if context is not None and context is not page:
+            steps.append(("context", getattr(context, "close", None)))
+        for label, closer in steps:
+            if callable(closer):
+                await _run_teardown_step(label, closer)
+
+    task = asyncio.create_task(_teardown())
     cancelled = None
-    for label, closer in steps:
-        if not callable(closer):
-            continue
+    while not task.done():
         try:
-            await asyncio.wait_for(asyncio.shield(closer()), _TEARDOWN_CLOSE_TIMEOUT_S)
+            await asyncio.shield(task)
         except asyncio.CancelledError as e:
             cancelled = e
-        except BaseException as e:
-            log.debug("Teardown %s failed: %s", label,
-                      (str(e) or type(e).__name__).splitlines()[0]
-                      if isinstance(e, Exception) else type(e).__name__)
+    if not task.cancelled():
+        task.result()
     if cancelled is not None:
         raise cancelled
 

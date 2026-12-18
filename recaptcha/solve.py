@@ -106,7 +106,7 @@ async def _solve_via_execute(sitekey: str, url: str, action: str,
                 return {"error": "execute() timed out (no token)",
                         "elapsed": round(time.monotonic() - t0, 1)}
             finally:
-                await page.close()
+                await close_page_context(page)
 
 
 def _siteverify(token: str, secret: str) -> dict:
@@ -609,7 +609,7 @@ async def solve_recaptcha_v2(sitekey: str, url: str,
                 return {"error": f"failed after {max_attempts} attempts",
                         "elapsed": round(time.monotonic() - t0, 1)}
             finally:
-                await page.close()
+                await close_page_context(page)
 
 
 async def solve_recaptcha_v2_realpage(url: str, sitekey: str = None,

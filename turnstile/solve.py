@@ -135,7 +135,7 @@ async def solve_turnstile(sitekey: str, url: str, action: str = None,
                         "elapsed": round(time.monotonic() - t0, 1),
                         "method": "route", **fp}
             finally:
-                await page.close()
+                await close_page_context(page)
 
 
 # ── solve_and_verify ────────────────────────────────────────────────
@@ -181,7 +181,7 @@ async def solve_and_verify(sitekey: str, verify_url: str,
                         "method": "route",
                         "elapsed": round(time.monotonic() - t0, 1), **fp}
             finally:
-                await page.close()
+                await close_page_context(page)
 
 
 # ── Real-page solver ────────────────────────────────────────────────

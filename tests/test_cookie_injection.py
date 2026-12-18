@@ -3,6 +3,7 @@
 Stubbed only — no network, no real browser. Flows drive fake
 browser/context/page objects that record an ordered call ledger.
 """
+import ast
 import asyncio
 import importlib
 import logging
@@ -276,6 +277,7 @@ def test_teardown_bounds_wedged_close_and_still_closes_context(monkeypatch):
         async def close(self):
             events.append("page-started")
             await asyncio.sleep(1)  # wedged browser close
+            events.append("page-finished")
 
     asyncio.run(cb.close_page_context(_Page()))
     assert events == ["page-started", "context"]
@@ -290,6 +292,68 @@ def test_teardown_failure_does_not_mask_result_or_skip_context(monkeypatch):
     assert r["token"] == "0.tok"
     assert log["page_closed"] == 1 and log["context_closed"] == 1
     assert log["browser_exited"] == 1
+
+
+def test_cancelled_teardown_completes_both_closes_then_reraises():
+    from common.browser import close_page_context
+    events = []
+    page_started = asyncio.Event()
+    ctx_started = asyncio.Event()
+    release_page = asyncio.Event()
+    release_ctx = asyncio.Event()
+
+    class _Ctx:
+        async def close(self):
+            events.append("ctx-start")
+            ctx_started.set()
+            await release_ctx.wait()
+            events.append("ctx-done")
+
+    class _Page:
+        context = _Ctx()
+
+        async def close(self):
+            events.append("page-start")
+            page_started.set()
+            await release_page.wait()
+            events.append("page-done")
+
+    async def _run():
+        task = asyncio.create_task(close_page_context(_Page()))
+        await page_started.wait()
+        task.cancel()
+        await asyncio.sleep(0.05)
+        assert not task.done()
+        assert not ctx_started.is_set(), "context close started before page close finished"
+        release_page.set()
+        await ctx_started.wait()
+        task.cancel()
+        await asyncio.sleep(0.05)
+        assert not task.done(), "teardown returned before context close finished"
+        release_ctx.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(_run())
+    assert events == ["page-start", "page-done", "ctx-start", "ctx-done"]
+
+
+def test_every_launch_site_bonds_close_page_context():
+    expected = {"turnstile/solve.py": (3, 3), "recaptcha/solve.py": (5, 5),
+                "hcaptcha/solve.py": (3, 3)}
+    root = Path(__file__).resolve().parent.parent
+    for rel, (want_launch, want_close) in expected.items():
+        tree = ast.parse((root / rel).read_text())
+        calls = [n.func for n in ast.walk(tree) if isinstance(n, ast.Call)]
+        launches = sum(isinstance(f, ast.Attribute) and f.attr == "launch_async"
+                       for f in calls)
+        closes = sum(isinstance(f, ast.Name) and f.id == "close_page_context"
+                     for f in calls)
+        page_close = any(isinstance(f, ast.Attribute) and f.attr == "close"
+                         and isinstance(f.value, ast.Name) and f.value.id == "page"
+                         for f in calls)
+        assert (launches, closes, page_close) == (want_launch, want_close, False), rel
+
 
 
 # ── server validation + dispatch wiring ───────────────────────────────

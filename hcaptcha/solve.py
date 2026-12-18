@@ -216,7 +216,7 @@ async def solve_hcaptcha(sitekey: str, url: str, max_attempts: int = 3,
                 return {"error": "No token obtained",
                         "elapsed": round(time.monotonic() - t0, 1)}
             finally:
-                await page.close()
+                await close_page_context(page)
 
 
 # ── Invisible (execute) ────────────────────────────────────────────────
@@ -251,7 +251,7 @@ async def solve_hcaptcha_invisible(sitekey: str, url: str, proxy: str = None) ->
                 return {"error": "execute() timed out",
                         "elapsed": round(time.monotonic() - t0, 1)}
             finally:
-                await page.close()
+                await close_page_context(page)
 
 
 # ── Real page solver ──────────────────────────────────────────────────
