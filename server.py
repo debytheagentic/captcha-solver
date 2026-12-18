@@ -70,6 +70,8 @@ _bearer = HTTPBearer(auto_error=False, description="Bearer token (required on th
 SUPPORTED = ["turnstile", "recaptcha", "hcaptcha", "cloudflare", "awswaf", "botguard", "datadome", "perimeterx", "akamai", "aliyun", "arkose", "image", "ocr", "math", "clerk_protect"]
 # Page-level solvers that harvest a cookie/token from the live page (no sitekey needed).
 _PAGE_LEVEL = ("cloudflare", "awswaf", "botguard", "datadome", "perimeterx", "akamai", "clerk_protect")
+# Browser types whose real_page path accepts a caller cookie jar (`cookies`).
+_COOKIE_TYPES = ("turnstile", "recaptcha", "hcaptcha")
 # Solvers that supply their own canonical URL (caller need not pass `url`).
 # datadome is NOT here: the caller passes the DataDome-fronted url (+ referer) itself.
 _SELF_URL = ("botguard", "perimeterx", "aliyun", "arkose", "image", "ocr", "math")
@@ -257,6 +259,16 @@ class SolveRequest(BaseModel):
         "call returns 408 and the browser is released.")
     pre_actions: Optional[list[PreAction]] = Field(None, description="Steps to run before solving (real_page).")
     post_fetch: Optional[list[PostFetch]] = Field(None, description="API calls after solving (real_page).")
+    cookies: Optional[list[dict]] = Field(
+        None, description="Caller cookie jar seeded into the browser context BEFORE navigation "
+        "(real_page only, types turnstile/recaptcha/hcaptcha; Playwright add_cookies shape). "
+        "name + value required; domain and path optional (path defaults to '/'; omitting both "
+        "domain and url seeds a host-only cookie for the request url's origin; pass `url` "
+        "instead of domain/path for an explicit URL-scoped cookie). Bounds: max 50 entries, "
+        "4096 bytes per value, 64 KiB name+value total; out-of-bounds or invalid entries are "
+        "400 and nothing is applied. `__Host-` cookies are forced host-only (domain stripped, "
+        "count logged). Values are never logged, echoed, or persisted. Not accepted on "
+        "route-intercept solves.")
     managed: Optional[bool] = Field(
         False, description="Turnstile real_page only: managed/interaction-only challenge "
         "(token-first polling, no upfront blocking checkbox click). Default False preserves "
@@ -497,7 +509,7 @@ async def _dispatch(req: SolveRequest) -> dict:
                     return await solve_turnstile_realpage(
                         req.url, req.sitekey, req.timeout_s, actions, fetches,
                         action=req.action, cdata=req.cdata, proxy=req.proxy,
-                        managed=bool(req.managed))
+                        managed=bool(req.managed), cookies=req.cookies)
             else:
                 kind = "route"
 
@@ -518,7 +530,8 @@ async def _dispatch(req: SolveRequest) -> dict:
         elif req.real_page:
             actions, fetches = _extract(req)
             r = await solve_hcaptcha_realpage(
-                req.url, req.sitekey, req.timeout_s, actions, fetches, proxy=req.proxy)
+                req.url, req.sitekey, req.timeout_s, actions, fetches, proxy=req.proxy,
+                cookies=req.cookies)
         else:
             r = await solve_hcaptcha(req.sitekey, req.url, proxy=req.proxy)
         return {"type": "hcaptcha", **r}
@@ -628,7 +641,7 @@ async def _dispatch(req: SolveRequest) -> dict:
             r = await solve_recaptcha_v3_realpage(
                 req.url, req.sitekey, req.action or "submit",
                 enterprise=req.enterprise, timeout_s=req.timeout_s,
-                pre_actions=actions, proxy=req.proxy)
+                pre_actions=actions, proxy=req.proxy, cookies=req.cookies)
         else:
             r = await solve_recaptcha_v3(
                 req.sitekey, req.url, req.action or "submit",
@@ -640,7 +653,7 @@ async def _dispatch(req: SolveRequest) -> dict:
                 req.url, req.sitekey, req.action or "submit",
                 enterprise=req.enterprise, timeout_s=req.timeout_s,
                 pre_actions=actions, proxy=req.proxy,
-                classifier=req.classifier)
+                classifier=req.classifier, cookies=req.cookies)
         else:
             r = await solve_recaptcha_invisible(
                 req.sitekey, req.url, req.action or "submit",
@@ -651,7 +664,7 @@ async def _dispatch(req: SolveRequest) -> dict:
             r = await solve_recaptcha_v2_realpage(
                 req.url, req.sitekey, actions, fetches,
                 timeout_s=req.timeout_s, proxy=req.proxy,
-                classifier=req.classifier)
+                classifier=req.classifier, cookies=req.cookies)
         else:
             r = await solve_recaptcha_v2(
                 req.sitekey, req.url, enterprise=req.enterprise,
@@ -732,6 +745,18 @@ async def solve(req: SolveRequest = Body(..., openapi_examples=_SOLVE_EXAMPLES))
     if req.type not in _PAGE_LEVEL and req.type not in ("aliyun", "arkose", "image", "ocr", "math") and not req.sitekey:
         raise HTTPException(400, f"sitekey is required for type={req.type}")
     _validate_urls(req)
+    if req.cookies is not None:
+        turnstile_verify = (req.type == "turnstile" and req.verify_url and req.verify_payload)
+        hcaptcha_invisible = (req.type == "hcaptcha" and req.action == "invisible")
+        if (req.type not in _COOKIE_TYPES or not req.real_page
+                or turnstile_verify or hcaptcha_invisible):
+            raise HTTPException(400, "cookies: only supported for real_page solves of "
+                                     + "/".join(_COOKIE_TYPES))
+        try:
+            from common.browser import normalize_cookie_jar
+            req.cookies = normalize_cookie_jar(req.cookies, req.url)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
 
     sk = req.sitekey or ""  # cloudflare has no sitekey
     log.info("Solve: type=%s sitekey=%s url=%s", req.type, sk[:12], req.url)

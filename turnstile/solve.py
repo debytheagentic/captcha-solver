@@ -14,7 +14,8 @@ from pathlib import Path
 
 import cloakbrowser
 
-from common.browser import browser_kwargs, run_pre_actions, run_post_fetch, fetch_from_page, route_glob
+from common.browser import (browser_kwargs, run_pre_actions, run_post_fetch, fetch_from_page,
+                            route_glob, normalize_cookie_jar, apply_cookies, close_page_context)
 
 log = logging.getLogger(__name__)
 _solve_lock = asyncio.Lock()
@@ -525,9 +526,11 @@ async def _landed(page) -> tuple:
 
 
 async def _realpage_flow(page, *, url, sitekey, timeout_s, pre_actions, post_fetch,
-                         action, cdata, managed=False, t0) -> dict:
+                         action, cdata, managed=False, t0, cookies=None) -> dict:
     """Nav → pre_actions → widget → checkbox → harvest → fingerprint on a caller-owned page."""
     try:
+        cookies = normalize_cookie_jar(cookies, url)
+        await apply_cookies(page, cookies)
         try:
             await page.goto(url, wait_until="domcontentloaded", timeout=45000)
         except Exception as e:
@@ -642,7 +645,7 @@ async def _realpage_flow(page, *, url, sitekey, timeout_s, pre_actions, post_fet
         result.update(await _fingerprint(page))
         return result
     finally:
-        await page.close()
+        await close_page_context(page)
 
 
 async def solve_turnstile_realpage(url: str, sitekey: str = None,
@@ -652,7 +655,8 @@ async def solve_turnstile_realpage(url: str, sitekey: str = None,
                                    action: str = None,
                                    cdata: str = None,
                                    proxy: str = None,
-                                   managed: bool = False) -> dict:
+                                   managed: bool = False,
+                                   cookies: list = None) -> dict:
     """Navigate a real page, execute pre_actions, click the CF Turnstile checkbox,
     return the token and browser cookies.
 
@@ -674,13 +678,17 @@ async def solve_turnstile_realpage(url: str, sitekey: str = None,
     attempts). True is for managed / interaction-only challenges that never render a
     checkbox: poll the token first, then click as soon as the expanded iframe resolves.
 
+    cookies — optional caller jar (Playwright add_cookies shape), seeded into the
+    browser context before the first navigation; values are never logged.
+
+
     Selector formats supported: CSS, XPath (//), text=, regex=, role=
     """
     t0 = time.monotonic()
 
     opts = {"url": url, "sitekey": sitekey, "timeout_s": timeout_s, "pre_actions": pre_actions,
             "post_fetch": post_fetch, "action": action, "cdata": cdata, "managed": managed,
-            "t0": t0}
+            "t0": t0, "cookies": cookies}
 
     async with _solve_lock:
         async with await cloakbrowser.launch_async(**_browser_kwargs(proxy)) as browser:

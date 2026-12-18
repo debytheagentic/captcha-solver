@@ -25,7 +25,8 @@ from pathlib import Path
 import cloakbrowser
 
 from common.browser import (browser_kwargs, click_in_frame, run_pre_actions,
-                            run_post_fetch, route_glob)
+                            run_post_fetch, route_glob, normalize_cookie_jar,
+                            apply_cookies, close_page_context)
 from .classifier import get_keypool as _get_keypool
 from .image_solve import image_failure, solve_image_challenge
 
@@ -200,7 +201,8 @@ async def _simulate_behavior(page):
 
 async def solve_recaptcha_v3_realpage(url: str, sitekey: str, action: str = "submit",
                                       enterprise: bool = False, timeout_s: int = 90,
-                                      pre_actions: list = None, proxy: str = None) -> dict:
+                                      pre_actions: list = None, proxy: str = None,
+                                      cookies: list = None) -> dict:
     """Mint a v3/Enterprise token on the REAL page (no route intercept).
 
     Navigates the genuine URL (real DOM, real cookies, real origin), runs optional
@@ -212,10 +214,12 @@ async def solve_recaptcha_v3_realpage(url: str, sitekey: str, action: str = "sub
     t0 = time.monotonic()
     lib = "enterprise.js" if enterprise else "api.js"
     ns = "enterprise" if enterprise else "standard"
+    cookies = normalize_cookie_jar(cookies, url)
     async with _solve_lock:
         async with await cloakbrowser.launch_async(**_browser_kwargs(proxy)) as browser:
             page = await browser.new_page()
             try:
+                await apply_cookies(page, cookies)
                 await page.goto(url, wait_until="domcontentloaded", timeout=45000)
                 if pre_actions:
                     await run_pre_actions(page, pre_actions)
@@ -239,7 +243,7 @@ async def solve_recaptcha_v3_realpage(url: str, sitekey: str, action: str = "sub
                 return {"error": "execute() timed out (no token)",
                         "elapsed": round(time.monotonic() - t0, 1)}
             finally:
-                await page.close()
+                await close_page_context(page)
 
 
 # ── invisible on the REAL page (Enterprise-safe) ────────────────────
@@ -372,7 +376,7 @@ async def solve_recaptcha_invisible_realpage(
         url: str, sitekey: str, action: str = "submit",
         enterprise: bool = False, timeout_s: int = 90,
         pre_actions: list = None, proxy: str = None,
-        classifier: str = None) -> dict:
+        classifier: str = None, cookies: list = None) -> dict:
     """Mint an invisible reCAPTCHA token on the REAL page (no route intercept).
 
     Prefer page-native grecaptcha[.enterprise] → execute(). If Google escalates to
@@ -383,10 +387,12 @@ async def solve_recaptcha_invisible_realpage(
     method = "invisible-enterprise-realpage" if enterprise else "invisible-realpage"
     # Resolve once so a bad classifier fails fast (before browser launch).
     keypool = _get_keypool(classifier)
+    cookies = normalize_cookie_jar(cookies, url)
     async with _solve_lock:
         async with await cloakbrowser.launch_async(**_browser_kwargs(proxy)) as browser:
             page = await browser.new_page()
             try:
+                await apply_cookies(page, cookies)
                 await page.goto(url, wait_until="domcontentloaded", timeout=45000)
                 if pre_actions:
                     await run_pre_actions(page, pre_actions)
@@ -469,7 +475,7 @@ async def solve_recaptcha_invisible_realpage(
                                     f" (image challenge attempted {image_attempts}x)")
                 return out
             finally:
-                await page.close()
+                await close_page_context(page)
 
 
 # ── v2 checkbox: click + (best-effort) audio fallback ───────────────
@@ -611,7 +617,7 @@ async def solve_recaptcha_v2_realpage(url: str, sitekey: str = None,
                                       post_fetch: list = None,
                                       timeout_s: int = 60,
                                       proxy: str = None,
-                                      classifier: str = None) -> dict:
+                                      classifier: str = None, cookies: list = None) -> dict:
     """Solve v2 on the REAL page (no route intercept) — the realistic production path.
 
     Navigates the actual site, runs optional pre_actions, clicks the checkbox in the
@@ -627,10 +633,12 @@ async def solve_recaptcha_v2_realpage(url: str, sitekey: str = None,
     t0 = time.monotonic()
     # Resolve once so a bad classifier fails fast (before browser launch).
     keypool = _get_keypool(classifier)
+    cookies = normalize_cookie_jar(cookies, url)
     async with _solve_lock:
         async with await cloakbrowser.launch_async(**_browser_kwargs(proxy)) as browser:
             page = await browser.new_page()
             try:
+                await apply_cookies(page, cookies)
                 await page.goto(url, wait_until="domcontentloaded", timeout=45000)
                 if pre_actions:
                     await run_pre_actions(page, pre_actions)
@@ -726,4 +734,4 @@ async def solve_recaptcha_v2_realpage(url: str, sitekey: str = None,
                     result["post_fetch"] = await run_post_fetch(page, post_fetch, token)
                 return result
             finally:
-                await page.close()
+                await close_page_context(page)

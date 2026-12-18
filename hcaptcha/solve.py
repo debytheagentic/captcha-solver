@@ -24,8 +24,8 @@ import cloakbrowser
 
 from common.keys import mistral_keyfile
 from common.mistral import KeyPool
-from common.browser import browser_kwargs, run_pre_actions, run_post_fetch, route_glob
-
+from common.browser import (browser_kwargs, run_pre_actions, run_post_fetch, route_glob,
+                            normalize_cookie_jar, apply_cookies, close_page_context)
 log = logging.getLogger(__name__)
 _solve_lock = asyncio.Lock()
 _TEMPLATE_PATH = Path(__file__).parent / "template.html"
@@ -283,7 +283,7 @@ async def solve_hcaptcha_realpage(url: str, sitekey: str = None,
                                    timeout_s: int = 60,
                                    pre_actions: list = None,
                                    post_fetch: list = None,
-                                   proxy: str = None) -> dict:
+                                   proxy: str = None, cookies: list = None) -> dict:
     """Navigate a real page, execute pre_actions, click hCaptcha checkbox,
     return token + cookies + optional post_fetch results.
 
@@ -297,10 +297,12 @@ async def solve_hcaptcha_realpage(url: str, sitekey: str = None,
     Use __TOKEN__ placeholder in post_fetch bodies to inject the solved token.
     """
     t0 = time.monotonic()
+    cookies = normalize_cookie_jar(cookies, url)
     async with _solve_lock:
         async with await cloakbrowser.launch_async(**_browser_kwargs(proxy)) as browser:
             page = await browser.new_page()
             try:
+                await apply_cookies(page, cookies)
                 await page.goto(url, wait_until="domcontentloaded", timeout=45000)
                 if pre_actions:
                     await run_pre_actions(page, pre_actions)
@@ -345,7 +347,7 @@ async def solve_hcaptcha_realpage(url: str, sitekey: str = None,
 
                 return result
             finally:
-                await page.close()
+                await close_page_context(page)
 
 
 if __name__ == "__main__":

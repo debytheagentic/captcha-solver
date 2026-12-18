@@ -111,7 +111,7 @@ async def should_offload(local_lock: asyncio.Lock, req) -> bool:
     `jsd/main.js` telemetry and strips private proxies, so its token fails Cloudflare
     server-side validation. Those requests wait for the local CloakBrowser seat.
     """
-    if req.real_page or _proxy_is_local(req.proxy):
+    if req.real_page or getattr(req, "cookies", None) or _proxy_is_local(req.proxy):
         return False                   # pool can't reproduce this request -> local seat only
     if not offload_available():        # enabled + not circuit-broken
         return False

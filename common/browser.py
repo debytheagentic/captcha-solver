@@ -280,6 +280,148 @@ def browser_kwargs(prefix: str, proxy: str = None) -> dict:
     return kw
 
 
+# ── Caller cookie-jar injection + airtight teardown (real_page flows) ──
+# Hard bounds on a caller-supplied jar: out of bounds is a 400, never a silent truncation.
+COOKIE_MAX_ENTRIES = 50
+COOKIE_MAX_VALUE_BYTES = 4096
+COOKIE_MAX_TOTAL_BYTES = 64 * 1024
+_COOKIE_MAX_EXPIRES = 253402300799     # Playwright kMaxCookieExpiresDateInSeconds
+_COOKIE_SAMESITE = ("Strict", "Lax", "None")
+_TEARDOWN_CLOSE_TIMEOUT_S = 5.0
+
+
+def normalize_cookie_jar(cookies, target_url: str = None):
+    """Validate + normalize a caller cookie jar into Playwright `add_cookies` shape.
+
+    Idempotent: the server pre-validates (400 before any browser launch) and the
+    real-page flows call this again so direct callers get the same checks.
+    Raises ValueError("cookies: ...") naming the entry/field — never truncates,
+    never echoes values. Defaults: `path` -> "/"; with neither `domain` nor `url`
+    the cookie is host-only for `target_url`'s origin (passed as `url`, so the
+    installed Playwright derives path "/" and secure from the target scheme).
+    `url` and `domain`/`path` are mutually exclusive. `__Host-` names are forced
+    host-only on an https origin (Chrome drops __Host- cookies with a Domain
+    attribute); domain/url/path adjustments are counted in the log, never values.
+    """
+    if cookies is None:
+        return None
+    if not isinstance(cookies, list):
+        raise ValueError("cookies: must be a list of cookie objects")
+    if len(cookies) > COOKIE_MAX_ENTRIES:
+        raise ValueError(f"cookies: at most {COOKIE_MAX_ENTRIES} entries (got {len(cookies)})")
+    out, total, host_adjusted = [], 0, 0
+    for i, c in enumerate(cookies):
+        if not isinstance(c, dict):
+            raise ValueError(f"cookies[{i}]: must be an object")
+        name, value = c.get("name"), c.get("value")
+        if not isinstance(name, str) or not name:
+            raise ValueError(f"cookies[{i}].name: required non-empty string")
+        if not isinstance(value, str):
+            raise ValueError(f"cookies[{i}].value: required string")
+        vbytes = len(value.encode("utf-8"))
+        if vbytes > COOKIE_MAX_VALUE_BYTES:
+            raise ValueError(f"cookies[{i}].value: exceeds {COOKIE_MAX_VALUE_BYTES} bytes")
+        domain, path, url = c.get("domain"), c.get("path"), c.get("url")
+        for field, val in (("domain", domain), ("path", path), ("url", url)):
+            if val is not None and not isinstance(val, str):
+                raise ValueError(f"cookies[{i}].{field}: must be a string")
+        if url is not None and (domain is not None or path is not None):
+            raise ValueError(f"cookies[{i}]: pass either 'url' or 'domain'/'path', not both")
+        entry = {"name": name, "value": value}
+        if name.startswith("__Host-"):
+            # Chrome silently drops __Host- cookies carrying a Domain attribute (and
+            # requires Path=/ + Secure). Force host-only via an https origin url.
+            host = (urlsplit(url).netloc if url else
+                    domain.strip().lstrip(".") if domain else
+                    urlsplit(target_url).netloc if target_url else "")
+            if not host:
+                raise ValueError(f"cookies[{i}]: __Host- cookie needs a host "
+                                 "(domain, url, or request url)")
+            if (domain or path not in (None, "/")
+                    or (url and urlsplit(url).path not in ("", "/"))):
+                host_adjusted += 1
+            url, domain = f"https://{host}/", None
+        if url is not None:
+            entry["url"] = url
+        elif domain:
+            entry["domain"] = domain
+            entry["path"] = path or "/"
+        elif target_url:
+            parts = urlsplit(target_url)
+            if not parts.scheme or not parts.netloc:
+                raise ValueError(f"cookies[{i}]: no 'domain'/'url' and request url is not absolute")
+            entry["url"] = f"{parts.scheme}://{parts.netloc}/"
+        else:
+            raise ValueError(f"cookies[{i}]: needs 'domain' or 'url'")
+        expires = c.get("expires")
+        if expires is not None:
+            if (not isinstance(expires, (int, float)) or isinstance(expires, bool)
+                    or expires != expires or expires in (float("inf"), float("-inf"))):
+                raise ValueError(f"cookies[{i}].expires: must be a unix timestamp number")
+            if expires < 0 and expires != -1:
+                raise ValueError(f"cookies[{i}].expires: must be -1 or a positive unix timestamp")
+            if expires > _COOKIE_MAX_EXPIRES:
+                raise ValueError(f"cookies[{i}].expires: exceeds the browser cap")
+            entry["expires"] = expires
+        for flag in ("httpOnly", "secure"):
+            v = c.get(flag)
+            if v is not None:
+                if not isinstance(v, bool):
+                    raise ValueError(f"cookies[{i}].{flag}: must be a boolean")
+                entry[flag] = v
+        same = c.get("sameSite")
+        if same is not None:
+            if same not in _COOKIE_SAMESITE:
+                raise ValueError(f"cookies[{i}].sameSite: must be Strict, Lax, or None")
+            entry["sameSite"] = same
+        total += len(name.encode("utf-8")) + vbytes
+        out.append(entry)
+    if total > COOKIE_MAX_TOTAL_BYTES:
+        raise ValueError(f"cookies: total name+value bytes exceed {COOKIE_MAX_TOTAL_BYTES}")
+    if host_adjusted:
+        log.info("cookies: forced %d __Host- cookie(s) host-only", host_adjusted)
+    return out
+
+
+async def apply_cookies(page, cookies) -> None:
+    """Seed the normalized jar before page.goto. No jar -> no add_cookies call at all."""
+    if not cookies:
+        return
+    try:
+        await page.context.add_cookies(cookies)
+    except Exception as e:
+        # Playwright's own cookie errors can name cookies; never echo jar data.
+        raise ValueError(f"cookies: rejected by browser ({type(e).__name__})") from None
+
+
+async def close_page_context(page) -> None:
+    """Airtight real_page teardown: close the page AND its browser context.
+
+    Each close is bounded + shielded so a wedged browser cannot stall the launch
+    context manager's unwind (which would leave the browser process tree alive);
+    a cancellation arriving mid-teardown is remembered, the remaining closes still
+    run, then the cancellation is re-raised.
+    """
+    context = getattr(page, "context", None)
+    steps = [("page", getattr(page, "close", None))]
+    if context is not None and context is not page:
+        steps.append(("context", getattr(context, "close", None)))
+    cancelled = None
+    for label, closer in steps:
+        if not callable(closer):
+            continue
+        try:
+            await asyncio.wait_for(asyncio.shield(closer()), _TEARDOWN_CLOSE_TIMEOUT_S)
+        except asyncio.CancelledError as e:
+            cancelled = e
+        except BaseException as e:
+            log.debug("Teardown %s failed: %s", label,
+                      (str(e) or type(e).__name__).splitlines()[0]
+                      if isinstance(e, Exception) else type(e).__name__)
+    if cancelled is not None:
+        raise cancelled
+
+
 def route_glob(url: str) -> str:
     """Glob for page.route() that matches the target with or without a trailing slash,
     plus any sub-path.
