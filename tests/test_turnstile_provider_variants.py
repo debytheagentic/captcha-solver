@@ -254,15 +254,24 @@ class _Box:
 class _Frame:
     url = "https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b/orchestrate"
 
-    def __init__(self, engage="", box_width=300):
+    def __init__(self, engage="", box_width=300, child_frames=None, explode=False):
         self.engage = engage
         self.box_width = box_width
+        self.child_frames = child_frames or []
+        self.explode = explode
+
+    def __getattribute__(self, name):
+        if name == "child_frames" and object.__getattribute__(self, "explode"):
+            raise RuntimeError("child_frames boom")
+        return object.__getattribute__(self, name)
 
     async def frame_element(self):
         return _Box(self.box_width)
 
     async def evaluate(self, js, *a):
         assert js is _ENGAGED_JS
+        if self.explode:
+            raise RuntimeError("evaluate boom")
         return self.engage
 
     async def click(self, sel, timeout=None):
@@ -291,6 +300,28 @@ class _ClickPage:
 def test_click_reports_landed_only_on_engagement(monkeypatch):
     monkeypatch.setattr("turnstile.solve._ENGAGE_S", 0.2)
     page = _ClickPage(engage="checkbox")
+
+    assert asyncio.run(_click_turnstile_checkbox(page)) is True
+    assert page.clicks == 1
+
+
+def test_click_landed_on_descendant_frame(monkeypatch):
+    """The top frame shows no engagement; a child frame's checkbox does."""
+    monkeypatch.setattr("turnstile.solve._ENGAGE_S", 0.2)
+    page = _ClickPage(engage="")
+    page.frames[0].child_frames = [_Frame(engage="checkbox")]
+
+    assert asyncio.run(_click_turnstile_checkbox(page)) is True
+    assert page.clicks == 1
+
+
+def test_descendant_scan_tolerates_frame_errors(monkeypatch):
+    """An exploding child_frames/evaluate must not abort the scan for later frames."""
+    monkeypatch.setattr("turnstile.solve._ENGAGE_S", 0.2)
+    page = _ClickPage(engage="")
+    broken = _Frame(engage="", explode=True)
+    page.frames[0].child_frames = [_Frame(engage="", explode=True), broken,
+                                   _Frame(engage="checkbox")]
 
     assert asyncio.run(_click_turnstile_checkbox(page)) is True
     assert page.clicks == 1

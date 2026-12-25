@@ -354,6 +354,8 @@ _DIAG_JS = """
 """
 
 _ENGAGE_S = 3.0      # how long a dispatched click gets to show engagement
+_MAX_ENGAGE_DEPTH = 4  # descendant-frame scan bounds for engagement evidence
+_MAX_ENGAGE_FRAMES = 32
 _MAX_MISSED = 2      # dispatched-but-unengaged clicks before giving up on the point
 _MAX_RELOAD_RETRIES = 2
 _RETRY_ENTRY_S = 10.0  # remaining budget required before starting a reload round
@@ -424,7 +426,8 @@ async def _click_landed(page, fr) -> str:
     `_human_click_iframe`; re-measuring the box here would be worse than useless — a
     widget that collapses right after a successful pass would be judged "not landed"
     while its token is already sitting in the DOM, and the caller would reload over it.
-    So evidence alone decides: checkbox checked/aria-checked, or a token.
+    So evidence alone decides: checkbox checked/aria-checked (on the iframe or a
+    descendant frame), or a token.
     """
     deadline = time.monotonic() + _ENGAGE_S
     while True:
@@ -433,11 +436,23 @@ async def _click_landed(page, fr) -> str:
                 return "token"
         except Exception:
             pass
-        try:
-            if await fr.evaluate(_ENGAGED_JS):
-                return "checkbox"
-        except Exception:
-            pass
+        stack, seen = [(fr, 0)], 0
+        while stack and seen < _MAX_ENGAGE_FRAMES:
+            frame, depth = stack.pop()
+            seen += 1
+            try:
+                if await frame.evaluate(_ENGAGED_JS):
+                    return "checkbox"
+            except Exception:
+                pass
+            if depth < _MAX_ENGAGE_DEPTH:
+                try:
+                    children = getattr(frame, "child_frames", []) or []
+                except Exception:
+                    children = []
+                for child in children:
+                    if seen + len(stack) < _MAX_ENGAGE_FRAMES:
+                        stack.append((child, depth + 1))
         if time.monotonic() >= deadline:
             return ""
         await asyncio.sleep(0.25)

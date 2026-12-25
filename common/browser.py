@@ -8,6 +8,7 @@ import asyncio
 import json
 import logging
 import os
+import platform
 import re
 import time
 from urllib.error import HTTPError
@@ -259,6 +260,22 @@ async def run_pre_actions(page, actions: list):
         await asyncio.sleep(0.5)
 
 
+def _fingerprint_platform() -> str:
+    """CloakBrowser fingerprint platform: must match the host OS (Linux binaries spoof
+    Windows by default while fonts/GPU come from the host, which anti-bot checks flag).
+    BROWSER_FINGERPRINT_PLATFORM pins it to linux/windows/macos; unset/invalid falls
+    back to the host OS."""
+    override = os.getenv("BROWSER_FINGERPRINT_PLATFORM", "").strip().lower()
+    if override in ("linux", "windows", "macos"):
+        return override
+    system = platform.system()
+    if system == "Darwin":
+        return "macos"
+    if system == "Windows":
+        return "windows"
+    return "linux"
+
+
 def browser_kwargs(prefix: str, proxy: str = None) -> dict:
     """Browser-trust levers shared by all browser solvers.
 
@@ -267,12 +284,17 @@ def browser_kwargs(prefix: str, proxy: str = None) -> dict:
     checkbox solvers (recaptcha/hcaptcha/botguard) headless=0.
     Service sets BROWSER_HEADLESS=0 so every solver runs headed under Xvfb.
 
+    Fingerprint platform follows the host OS via BROWSER_FINGERPRINT_PLATFORM
+    (linux/windows/macos; unset/invalid falls back to the host OS) so the
+    spoofed platform matches the host fonts/GPU.
+
     Proxy is per-request only — pass `proxy` explicitly. No env fallback.
     GEOIP stays per-prefix ({PREFIX}_GEOIP) because only proxy-aligned paths need it.
     """
     default_headless = "1" if prefix == "TURNSTILE" else "0"
     kw = {"humanize": True,
-          "headless": os.getenv("BROWSER_HEADLESS", default_headless) != "0"}
+          "headless": os.getenv("BROWSER_HEADLESS", default_headless) != "0",
+          "args": [f"--fingerprint-platform={_fingerprint_platform()}"]}
     if proxy:
         kw["proxy"] = proxy
     if os.getenv(f"{prefix}_GEOIP") == "1":
